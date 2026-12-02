@@ -146,15 +146,15 @@ static int max77705_get_online(struct regmap *regmap, int *val)
 	return 0;
 }
 
-static int max77705_set_integer(struct max77705_charger_data *chg, enum max77705_field_idx fidx,
-				unsigned int clamp_min, unsigned int clamp_max,
-				unsigned int div, int val)
+static int max77705_set_charge_current(struct max77705_charger_data *chg, int val)
 {
 	unsigned int regval;
 
-	regval = clamp_val(val, clamp_min, clamp_max) / div;
+	/* 6-bit CHG_CC field tops out at 0x3f * 50 mA = 3150 mA */
+	regval = clamp(val, MAX77705_CURRENT_CHGIN_MIN, MAX77705_CURRENT_CHG_MAX) /
+		 MAX77705_CURRENT_CHG_STEP;
 
-	return regmap_field_write(chg->rfield[fidx], regval);
+	return regmap_field_write(chg->rfield[MAX77705_CHG_CC_LIM], regval);
 }
 
 /*
@@ -466,11 +466,7 @@ static int max77705_set_property(struct power_supply *psy,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
-		err = max77705_set_integer(chg, MAX77705_CHG_CC_LIM,
-					   MAX77705_CURRENT_CHGIN_MIN,
-					   MAX77705_CURRENT_CHG_MAX,
-					   MAX77705_CURRENT_CHG_STEP,
-					   val->intval);
+		err = max77705_set_charge_current(chg, val->intval);
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		mutex_lock(&chg->input_lock);
@@ -569,7 +565,6 @@ static int max77705_charger_initialize(struct max77705_charger_data *chg)
 	if (err)
 		goto err;
 
-	/* charge current 450mA(default) */
 	/* otg current limit 900mA */
 	err = regmap_field_write(chg->rfield[MAX77705_OTG_ILIM], MAX77705_OTG_ILIM_900);
 	if (err)
@@ -594,13 +589,30 @@ static int max77705_charger_initialize(struct max77705_charger_data *chg)
 	if (err)
 		goto err;
 
-	/* cv voltage 4.2V or 4.35V */
-	/* MINVSYS 3.6V(default) */
-	if (info->voltage_max_design_uv < 0) {
-		dev_warn(chg->dev, "missing battery:voltage-max-design-microvolt\n");
-		max77705_set_float_voltage(chg, 4200000);
+	/*
+	 * cv voltage: prefer constant-charge-voltage-max-microvolt if set,
+	 * else voltage-max-design-microvolt, else 4.2V; MINVSYS 3.6V(default)
+	 */
+	if (info->constant_charge_voltage_max_uv > 0) {
+		err = max77705_set_float_voltage(chg, info->constant_charge_voltage_max_uv);
+	} else if (info->voltage_max_design_uv > 0) {
+		err = max77705_set_float_voltage(chg, info->voltage_max_design_uv);
 	} else {
-		max77705_set_float_voltage(chg, info->voltage_max_design_uv);
+		dev_warn(chg->dev, "missing battery:voltage-max-design-microvolt\n");
+		err = max77705_set_float_voltage(chg, 4200000);
+	}
+	if (err)
+		goto err;
+
+	/*
+	 * Fast-charge CC limit from monitored-battery if provided; otherwise
+	 * leave CHG_CC at its hardware/bootloader setting (450mA POR default).
+	 */
+	if (info->constant_charge_current_max_ua > 0) {
+		err = max77705_set_charge_current(chg,
+						  info->constant_charge_current_max_ua);
+		if (err)
+			goto err;
 	}
 
 	err = regmap_field_write(chg->rfield[MAX77705_VCHGIN], MAX77705_VCHGIN_4_5);
