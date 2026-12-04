@@ -146,6 +146,7 @@ static int max17042_get_status(struct max17042_chip *chip, int *status)
 {
 	int ret, charge_full, charge_now;
 	int current_now;
+	union power_supply_propval val;
 	u32 data;
 
 	ret = power_supply_am_i_supplied(chip->battery);
@@ -155,6 +156,20 @@ static int max17042_get_status(struct max17042_chip *chip, int *status)
 	}
 	if (ret == 0) {
 		*status = POWER_SUPPLY_STATUS_DISCHARGING;
+		return 0;
+	}
+
+	/*
+	 * If a supplier reports Full (charger reached EOC/Done), trust it
+	 * before comparing FullCAP vs RepCap, which can diverge by more than
+	 * MAX17042_FULL_THRESHOLD and otherwise proceed to zero-crossing
+	 * instantaneous current noise.
+	 */
+	if (!power_supply_get_property_from_supplier(chip->battery,
+						     POWER_SUPPLY_PROP_STATUS,
+						     &val) &&
+	    val.intval == POWER_SUPPLY_STATUS_FULL) {
+		*status = POWER_SUPPLY_STATUS_FULL;
 		return 0;
 	}
 
