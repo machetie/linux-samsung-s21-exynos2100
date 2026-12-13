@@ -96,7 +96,8 @@
 #define EXYNOS_DECON_TRIG_TE_CNT_OFF		0x0038
 
 #define EXYNOS_DSIM_BL_BLANK_TIMEOUT_MS		50
-#define EXYNOS_DSIM_BL_FIFO_TIMEOUT_US		10000
+#define EXYNOS_DSIM_BL_FRAME_PERIOD_US		16667
+#define EXYNOS_DSIM_BL_FIFO_TIMEOUT_US		(2 * EXYNOS_DSIM_BL_FRAME_PERIOD_US + 6666)
 #define EXYNOS_DSIM_BL_RX_TIMEOUT_US		50000
 #define EXYNOS_DSIM_BL_DEFAULT_MIN		8
 #define EXYNOS_DSIM_BL_DEFAULT_MAX		2047
@@ -436,11 +437,38 @@ static void exynos_dsim_bl_record_tx(struct exynos_dsim_bl *dsim_bl,
 	ent->ret = ret;
 }
 
+static int exynos_dsim_bl_wait_tx_empty(struct exynos_dsim_bl *dsim_bl,
+				       u32 *fifo_out)
+{
+	u32 fifo;
+	int ret;
+
+	ret = readl_poll_timeout(dsim_bl->regs + EXYNOS_DSIM_FIFOCTRL, fifo,
+				 (fifo & EXYNOS_DSIM_FIFO_TX_EMPTY) ==
+				 EXYNOS_DSIM_FIFO_TX_EMPTY,
+				 10, EXYNOS_DSIM_BL_FIFO_TIMEOUT_US);
+	if (ret) {
+		/*
+		 * Re-sample once after poll expiry so a drain finishing on the
+		 * deadline boundary under active composition is treated as success.
+		 */
+		fifo = readl(dsim_bl->regs + EXYNOS_DSIM_FIFOCTRL);
+		if ((fifo & EXYNOS_DSIM_FIFO_TX_EMPTY) ==
+		    EXYNOS_DSIM_FIFO_TX_EMPTY)
+			ret = 0;
+	}
+	if (fifo_out)
+		*fifo_out = fifo;
+
+	return ret;
+}
+
 static int exynos_dsim_bl_send_raw(struct exynos_dsim_bl *dsim_bl, u32 hdr,
 				   const u8 *buf, size_t len,
 				   const char *cmd_name)
 {
 	u32 esc, orig_esc, fifo_pre, fifo, isrc, jpay = 0;
+	bool we_masked = false;
 	size_t i, w;
 	int ret;
 
@@ -453,6 +481,12 @@ static int exynos_dsim_bl_send_raw(struct exynos_dsim_bl *dsim_bl, u32 hdr,
 		return -ENODEV;
 	}
 
+	if (!dsim_bl->decon_held_masked && dsim_bl->decon_regs) {
+		exynos_dsim_bl_decon_set_mask(dsim_bl, true);
+		dsim_bl->decon_held_masked = true;
+		we_masked = true;
+	}
+
 	ret = exynos_dsim_bl_wait_blanking(dsim_bl);
 	if (ret) {
 		dev_warn_ratelimited(dsim_bl->dev,
@@ -462,7 +496,7 @@ static int exynos_dsim_bl_send_raw(struct exynos_dsim_bl *dsim_bl, u32 hdr,
 					 readl(dsim_bl->regs + EXYNOS_DSIM_FIFOCTRL),
 					 0, readl(dsim_bl->regs + EXYNOS_DSIM_INTSRC),
 					 ret);
-		return ret;
+		goto out_unmask;
 	}
 
 	fifo_pre = readl(dsim_bl->regs + EXYNOS_DSIM_FIFOCTRL);
@@ -483,9 +517,7 @@ static int exynos_dsim_bl_send_raw(struct exynos_dsim_bl *dsim_bl, u32 hdr,
 	writel(hdr, dsim_bl->regs + EXYNOS_DSIM_PKTHDR);
 	writel(0, dsim_bl->regs + EXYNOS_DSIM_CMD_CONFIG);
 
-	ret = readl_poll_timeout(dsim_bl->regs + EXYNOS_DSIM_FIFOCTRL, fifo,
-				 (fifo & EXYNOS_DSIM_FIFO_TX_EMPTY) == EXYNOS_DSIM_FIFO_TX_EMPTY,
-				 10, EXYNOS_DSIM_BL_FIFO_TIMEOUT_US);
+	ret = exynos_dsim_bl_wait_tx_empty(dsim_bl, &fifo);
 	isrc = readl(dsim_bl->regs + EXYNOS_DSIM_INTSRC);
 
 	if (esc != orig_esc)
@@ -497,7 +529,7 @@ static int exynos_dsim_bl_send_raw(struct exynos_dsim_bl *dsim_bl, u32 hdr,
 				     cmd_name, fifo, isrc);
 		exynos_dsim_bl_record_tx(dsim_bl, cmd_name, hdr, jpay,
 					 fifo_pre, fifo, isrc, ret);
-		return ret;
+		goto out_unmask;
 	}
 
 	if (isrc & (EXYNOS_DSIM_INTSRC_ABNORMAL_CMD | EXYNOS_DSIM_INTSRC_INVALID_SFR)) {
@@ -506,12 +538,18 @@ static int exynos_dsim_bl_send_raw(struct exynos_dsim_bl *dsim_bl, u32 hdr,
 				     cmd_name, isrc);
 		exynos_dsim_bl_record_tx(dsim_bl, cmd_name, hdr, jpay,
 					 fifo_pre, fifo, isrc, -EIO);
-		return -EIO;
+		ret = -EIO;
+		goto out_unmask;
 	}
 
 	exynos_dsim_bl_record_tx(dsim_bl, cmd_name, hdr, jpay,
 				 fifo_pre, fifo, isrc, 0);
-	return 0;
+out_unmask:
+	if (we_masked) {
+		exynos_dsim_bl_decon_set_mask(dsim_bl, false);
+		dsim_bl->decon_held_masked = false;
+	}
+	return ret;
 }
 
 static int exynos_dsim_bl_send_dcs_buf(struct exynos_dsim_bl *dsim_bl,
@@ -790,9 +828,7 @@ static void exynos_dsim_bl_read_dcs_ofs_locked(struct exynos_dsim_bl *dsim_bl,
 	if (use_pkt_go)
 		writel(0, dsim_bl->regs + EXYNOS_DSIM_CMD_CONFIG);
 
-	ret = readl_poll_timeout(dsim_bl->regs + EXYNOS_DSIM_FIFOCTRL, fifo,
-				 (fifo & EXYNOS_DSIM_FIFO_TX_EMPTY) == EXYNOS_DSIM_FIFO_TX_EMPTY,
-				 10, EXYNOS_DSIM_BL_FIFO_TIMEOUT_US);
+	ret = exynos_dsim_bl_wait_tx_empty(dsim_bl, &fifo);
 	if (ret) {
 		res->fifo = fifo;
 		res->isrc = readl(dsim_bl->regs + EXYNOS_DSIM_INTSRC);

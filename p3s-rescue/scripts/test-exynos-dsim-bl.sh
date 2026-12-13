@@ -482,11 +482,14 @@ static struct {
 	/* Failure injection */
 	int fail_intsrc_on_tx_idx;     /* 1-based tx index */
 	int fail_fifo_on_tx_idx;       /* 1-based tx index */
+	int drain_after_reads_on_tx_idx; /* 1-based tx index */
+	int drain_after_reads_cnt;
 	int fail_wait_blank_on_call;   /* 1-based wait_blank call index */
 	int tx_attempts;
 	int wait_blank_calls;
 	int fifo_reads_in_tx;
 	bool in_fifo_wait;
+	bool saw_decon_masked_on_pkthdr;
 	bool allow_sleep_cmds;
 	u32 mock_rxfifo[16];
 	int mock_rxfifo_len;
@@ -888,7 +891,10 @@ u32 mock_readl(const volatile void *addr)
 		if (g_hw.in_fifo_wait) {
 			g_hw.fifo_reads_in_tx++;
 			if (g_hw.fail_fifo_on_tx_idx == g_hw.tx_attempts)
-				return rx_empty; /* stay TX non-empty until poll timeout */
+				return rx_empty | EXYNOS_DSIM_FIFO_EMPTY_PL_SFR | BIT(16); /* stuck PH_SFR (0x00011107) */
+			if (g_hw.drain_after_reads_on_tx_idx == g_hw.tx_attempts &&
+			    g_hw.fifo_reads_in_tx <= g_hw.drain_after_reads_cnt)
+				return rx_empty | EXYNOS_DSIM_FIFO_EMPTY_PL_SFR | BIT(16);
 		}
 		return EXYNOS_DSIM_FIFO_TX_EMPTY | rx_empty;
 	}
@@ -952,6 +958,8 @@ void mock_writel(u32 val, volatile void *addr)
 	if (off == EXYNOS_DSIM_PKTHDR) {
 		struct sent_pkt p = {};
 		assert(g_hw.cmd_pkt_go);
+		if ((g_hw.mock_decon_mmio[0x30 / 4] & EXYNOS_DECON_TRIG_MASK) != 0)
+			g_hw.saw_decon_masked_on_pkthdr = true;
 		g_hw.tx_attempts++;
 		p.dtype = val & 0xff;
 		p.hdr = val;
@@ -1832,7 +1840,72 @@ int main(void)
 		printf("PASS: bl_sync=1 sends full s6e3had set_bl sequence (0x51/ELVSS/WRCTRLD/VAINT/IRC/ACL/0xF7) across 100..2047\n");
 	}
 
-	printf("ALL_TESTS_PASSED (23)\n");
+	/* 24. #151: slow >16.7ms PH_SFR drain (0x00011107 for 1800 reads = 18ms) succeeds */
+	assert(EXYNOS_DSIM_BL_FIFO_TIMEOUT_US > 2 * EXYNOS_DSIM_BL_FRAME_PERIOD_US);
+	reset_hw();
+	init_bl_dev(&priv, &bd, &dev);
+	priv.decon_regs = g_hw.mock_decon_mmio;
+	priv.decon_trig_off = 0x30;
+	bl_sync = true;
+	g_hw.drain_after_reads_on_tx_idx = 1; /* KEY1 ON */
+	g_hw.drain_after_reads_cnt = 1800;    /* 18 ms (> old 10 ms timeout & > 16.7 ms frame) */
+	bd.props.brightness = 900;
+	assert(exynos_dsim_bl_update_status(&bd) == 0);
+	assert(g_hw.warn_count == 0);
+	assert(priv.current_dbv == 900);
+	assert(priv.journal[0].ret == 0);
+	assert(g_hw.saw_decon_masked_on_pkthdr == true);
+	assert((g_hw.mock_decon_mmio[0x30 / 4] & EXYNOS_DECON_TRIG_MASK) == 0);
+	assert(g_hw.mutex_depth == 0);
+	printf("PASS: #151 18ms PH_SFR drain (>10ms, >16.7ms frame) succeeds with DECON0 TE masked across PKTHDR\n");
+
+	/* 25. #151: late-but-clean drain on deadline boundary is treated as success */
+	reset_hw();
+	init_bl_dev(&priv, &bd, &dev);
+	priv.decon_regs = g_hw.mock_decon_mmio;
+	priv.decon_trig_off = 0x30;
+	g_hw.drain_after_reads_on_tx_idx = 1;
+	g_hw.drain_after_reads_cnt = (EXYNOS_DSIM_BL_FIFO_TIMEOUT_US / 10) + 1;
+	bd.props.brightness = 1111;
+	assert(exynos_dsim_bl_update_status(&bd) == 0);
+	assert(g_hw.warn_count == 0);
+	assert(priv.current_dbv == 1111);
+	assert((g_hw.mock_decon_mmio[0x30 / 4] & EXYNOS_DECON_TRIG_MASK) == 0);
+	assert(g_hw.mutex_depth == 0);
+	printf("PASS: #151 late-but-clean deadline boundary drain succeeds without warning\n");
+
+	/* 26. #151: genuinely stuck PH_SFR still fails -ETIMEDOUT + diagnostics; LP readback also handles 18ms drain */
+	reset_hw();
+	init_bl_dev(&priv, &bd, &dev);
+	priv.decon_regs = g_hw.mock_decon_mmio;
+	priv.decon_trig_off = 0x30;
+	g_hw.fail_fifo_on_tx_idx = 1;
+	bd.props.brightness = 777;
+	assert(exynos_dsim_bl_update_status(&bd) == -ETIMEDOUT);
+	assert(g_hw.warn_count == 1);
+	assert(priv.journal[0].ret == -ETIMEDOUT);
+	assert((priv.journal[0].fifo_post & EXYNOS_DSIM_FIFO_TX_EMPTY) == EXYNOS_DSIM_FIFO_EMPTY_PL_SFR);
+	assert((g_hw.mock_decon_mmio[0x30 / 4] & EXYNOS_DECON_TRIG_MASK) == 0);
+	assert(*(u32 *)(g_hw.mmio + EXYNOS_DSIM_ESCMODE) == g_hw.initial_escmode);
+	assert(g_hw.mutex_depth == 0);
+
+	reset_hw();
+	init_bl_dev(&priv, &bd, &dev);
+	panel_model_init();
+	priv.decon_regs = g_hw.mock_decon_mmio;
+	priv.decon_trig_off = 0x30;
+	g_hw.drain_after_reads_on_tx_idx = 1; /* 0x37 max return packet size */
+	g_hw.drain_after_reads_cnt = 1800;    /* 18 ms drain */
+	{
+		struct exynos_dsim_bl_read_res res;
+		exynos_dsim_bl_read_dcs_locked(&priv, MIPI_DCS_GET_POWER_MODE, 1, &res);
+		assert(res.ret == 0);
+		assert(res.ecc_ok && res.data_len == 1 && res.data[0] == 0x9f);
+	}
+	assert(g_hw.mutex_depth == 0);
+	printf("PASS: #151 stuck PH_SFR still returns -ETIMEDOUT with tx_journal record and LP readback handles 18ms drain\n");
+
+	printf("ALL_TESTS_PASSED (26)\n");
 	return 0;
 }
 EOF

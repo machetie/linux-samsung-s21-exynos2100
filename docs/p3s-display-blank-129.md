@@ -188,4 +188,22 @@ Verification results on flashed `v91` (`[V91_PACKAGE_139]`, `[V91_FLASH_RESULT_1
 6. **Remaining Open Point (`verdict=PASS_PENDING_OWNER_VISUAL_CONFIRMATION`):**
    - Automated framebuffer (`grim`) and DDIC register checks are green, but `grim` cannot observe physical OLED emission. Issue `#139` remains **OPEN** until the owner visually confirms **10 neutral wakes on `v91`** (see `p3s-rescue/docs/owner-139-wake-check.md`).
 
+---
+
+## 11. DSIM0 FIFO Drain Timeout Fix Under Active Composition (`#151`, 2026-12-13)
+
+1. **Observed failure (`#151`, `2026-12-13T17:16:13Z`):**
+   - During a 180s on-screen UI + Panfrost GPU soak (`glmark2-es2-wayland` on `keel` `wayland-0`), a brightness write from `(sd-bright)` hit `-ETIMEDOUT` in `exynos-dsim-backlight`:
+     `DSIM0 FIFO drain timeout (KEY1 ON, FIFOCTRL=0x00011107 INTSRC=0x23140000)`.
+   - Register decode: `FIFOCTRL=0x00011107` shows `EMPTY_PL_SFR` (`BIT(8)`) = `1`, `EMPTY_PH_SFR` (`BIT(10)`) = `0`, and `BIT(16)` = `1` (payload drained, header still queued in `PH_SFR`), while `INTSRC=0x23140000` shows `PL_EMPTY` (`BIT(29)`) = `1` and `PH_EMPTY` (`BIT(28)`) = `0` (`0x03140000` are pre-existing sticky status bits not cleared by `EXYNOS_DSIM_INTSRC_CMD_MASK`). Subsequent `tx_journal` entries showed `fifo_pre=0x00005507`, proving the packet drained cleanly after the active frame finished.
+2. **Root cause (`drivers/video/backlight/exynos_dsim_bl.c`):**
+   - `exynos_dsim_bl_send_raw()` checked `exynos_dsim_bl_wait_blanking()` without masking `DECON0` HW TE trigger (`EXYNOS_DECON_TRIG_MASK`), allowing a TE-triggered `1440x3200` frame transfer to start between `wait_blanking()` and `PKTHDR` submission under active 60 Hz Wayland/GPU composition.
+   - `EXYNOS_DSIM_BL_FIFO_TIMEOUT_US` was `10000` us (10 ms) — shorter than one 60 Hz frame interval (`16667` us) — and `readl_poll_timeout()` returned `-ETIMEDOUT` without re-sampling `FIFOCTRL` on the deadline boundary.
+3. **Fix:**
+   - Derived `EXYNOS_DSIM_BL_FIFO_TIMEOUT_US` from the 60 Hz frame period (`EXYNOS_DSIM_BL_FRAME_PERIOD_US = 16667`, timeout `2 * 16667 + 6666 = 40000` us > 2 frames).
+   - Extracted shared `exynos_dsim_bl_wait_tx_empty()` helper (used by both `exynos_dsim_bl_send_raw()` and `exynos_dsim_bl_read_dcs_ofs_locked()`) that polls `EXYNOS_DSIM_FIFO_TX_EMPTY` and re-samples `FIFOCTRL` once on poll expiry so a late-but-clean deadline drain succeeds.
+   - Masked `EXYNOS_DECON_TRIG_MASK` around `wait_blanking()` -> `PKTHDR` -> `wait_tx_empty()` in `exynos_dsim_bl_send_raw()` when `!dsim_bl->decon_held_masked`.
+4. **Verification:**
+   - Host unit tests (`p3s-rescue/scripts/test-exynos-dsim-bl.sh`, wired into `verify.sh`): `ALL_TESTS_PASSED (26)` (covering 18 ms `PH_SFR` drain > 1 frame, deadline boundary drain, genuine stuck FIFO `-ETIMEDOUT` + `tx_journal`, `DECON0` TE mask across `PKTHDR`, and 18 ms LP readback drain).
+
 

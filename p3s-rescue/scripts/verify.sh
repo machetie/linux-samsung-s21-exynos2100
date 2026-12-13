@@ -2127,6 +2127,12 @@ if grep -q "exynos_dsim_bl_probe" "${OUTDIR}/verify-vmlinux.syms" \
 else
 	bad "vmlinux missing exynos_dsim_bl driver symbols"
 fi
+if [ -x "${SCRIPT_DIR}/test-exynos-dsim-bl.sh" ] \
+   && "${SCRIPT_DIR}/test-exynos-dsim-bl.sh" >/dev/null 2>&1; then
+	ok "test-exynos-dsim-bl.sh passed (26/26 incl. #151 DSIM0 FIFO drain & DECON0 mask controls)"
+else
+	bad "test-exynos-dsim-bl.sh failed"
+fi
 
 # Baseline after v73 gpb1 PASS (#65 Schritt 4): dual cs35l40@40/@41 on hsi2c_19 with vdd_ldo2 (0x03) + vbat
 section "PERIC2 HSI2C19 + SND + USB Audio + vdd_ldo2 + cs35l40@40/@41 (#60/#65 v74)"
