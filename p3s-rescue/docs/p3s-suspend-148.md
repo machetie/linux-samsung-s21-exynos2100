@@ -2,8 +2,8 @@
 
 - **Issue**: https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/148
 - **Date (UTC)**: 2026-12-13
-- **Device / Kernel**: `mb011` (SM-G998B, Exynos 2100), `7.3.0-p3s-rescue #1 SMP PREEMPT 1797158475 aarch64`, `boot_id=6c61b2ee-554d-4e61-ae41-e2c412541ef1`
-- **Verdict**: `BLOCKED` (kernel/DT/PMIC/cpuidle prerequisites incomplete; no auto-wake or recovery path available for unattended `/sys/power/state` testing)
+- **Initial Audit Kernel**: `mb011` (SM-G998B, Exynos 2100), `7.3.0-p3s-rescue #1 SMP PREEMPT 1797158475 aarch64`, `boot_id=6c61b2ee-554d-4e61-ae41-e2c412541ef1` (`BLOCKED`: no auto-wake or `pm_test`)
+- **v97 Post-Boot Update (`2e219561b`, 2026-12-13T16:55Z)**: `7.3.0-p3s-rescue #1 SMP PREEMPT 1797175578 aarch64`, `boot_id=d1d2f204-0879-4069-935e-b14da7982018`, `/dev/sda13` SHA-256 `8fbe87625fbbd5438c409dff3e710a5f7c00e0b8b2c80d16d8b00bf021c7e2cd` — **Verdict: `PARTIAL`** (RTC `wakealarm`, PMIC MFD IRQ domain, `alarmtimer`, `CONFIG_PM_DEBUG`/`pm_test`, and `pm_test=freezer` verified live; `devices`/`platform`/real `freeze` abort cleanly at `dpm_suspend()` on `brcmfmac` D3 timeout `-5` and `s6sy761_resume` `-19` without hanging)
 
 ---
 
@@ -280,3 +280,69 @@ sudo p3s-rescue/scripts/p3s-suspend-probe.sh --try-suspend freeze --allow-manual
    - Wire buck/LDO suspend opmodes (`S2MPS2X_OPMODE_SUSPEND`) and `regulator-state-mem` constraints in `s2mps2x-acpm-regulator.c` and `exynos2100-p3s.dts` (and drop `always-on` where appropriate for display/panel rails).
    - Add Exynos 2100 pinctrl `.suspend`/`.resume` pad retention, CMU `exynos_arm64_register_cmu_pm()` `suspend_regs`, `max77705` charger PM ops/IRQ, and real `exynos_pcie` Exynos 2100 link teardown/retrain across suspend/resume.
 4. **Userspace policy**: Remove `10-p3s-no-suspend.conf` and target masking in `p3s-rescue/scripts/build-rootfs.sh` only after `freeze` and `mem` pass wake + Wi-Fi + UI + idle-drain verification.
+
+---
+
+## 6. Post-Boot v97 Verification & Measurements (`2e219561b`)
+
+- **Flashed boot image**: `/var/tmp/p3s/BOOT-READY/v97-suspend-wake-148/boot.img` on `/dev/sda13`, SHA-256 `8fbe87625fbbd5438c409dff3e710a5f7c00e0b8b2c80d16d8b00bf021c7e2cd`
+- **Running kernel**: `Linux mb011 7.3.0-p3s-rescue #1 SMP PREEMPT 1797175578 aarch64`
+- **Boot ID**: `d1d2f204-0879-4069-935e-b14da7982018` (pre-flash `boot_id=6c61b2ee-554d-4e61-ae41-e2c412541ef1`; rollback image `/var/tmp/p3s/boot-v85-known-good.img` SHA-256 `20113ca3d93d4931e2ec62f92dbda0d01badcc37fd34cc57dea3c18ee24ad8bb` untouched)
+
+### Implemented in v97 (`2e219561b`)
+
+- `drivers/regulator/s2mps2x-acpm-regulator.c`: PMIC MFD `irq_chip` / `irq_domain` (`s2mps2x-pmic`) on `GIC_SPI 2`, child IRQ dispatch across `INT1..7`, and `irq_set_wake` forwarding.
+- `drivers/input/keyboard/s2mps23_acpm_key.c`: consumes PMIC MFD child IRQs without draining `INT1..7` directly.
+- `drivers/rtc/rtc-s2mps23-acpm.c`: `ALARM0` support (`.read_alarm`, `.set_alarm`, `.alarm_irq_enable`), threaded alarm IRQ (`s2mps23-rtc`), `device_init_wakeup(dev, true)`, `enable_irq_wake()` / `disable_irq_wake()` in PM ops (`RTC_FEATURE_ALARM` retained when IRQ is present).
+- `arch/arm64/boot/dts/exynos/exynos2100-p3s.dts`: `&main_pmic` marked `interrupt-controller`; `s2mps23-rtc` wired to `RTCA0` hwirq `10` with `wakeup-source`.
+- `arch/arm64/configs/p3s_rescue_defconfig`: `CONFIG_PM_DEBUG=y` enabled for bring-up (`CONFIG_CPU_IDLE`, `CONFIG_NO_HZ_IDLE`, `CONFIG_WATCHDOG` remain off).
+
+### Live Sysfs, RTC Wakealarm, and `pm_test` Report
+
+```text
+$ sudo p3s-rescue/scripts/p3s-suspend-probe.sh --report
+SUSPEND_PROBE_MODE=report
+CONFIG_SOURCE=/proc/config.gz
+KERNEL_CONFIG: SUSPEND=y SUSPEND_FREEZER=y PM_SLEEP=y PM_SLEEP_SMP=y PM_GENERIC_DOMAINS=y PM_GENERIC_DOMAINS_SLEEP=y CPU_IDLE=n NO_HZ_IDLE=n PM_DEBUG=y WATCHDOG=n EXYNOS_PMU=y EXYNOS_PM_DOMAINS=y RTC_DRV_S2MPS23_ACPM=y KEYBOARD_S2MPS23_ACPM=y REGULATOR_S2MPS2X_ACPM=y
+SYS_POWER: state='freeze mem' mem_sleep='s2idle [deep]' wakeup_count='5' pm_test='[none] core processors platform devices freezer'
+SUSPEND_STATS: success=0 fail=0 failed_freeze=0 failed_prepare=0 failed_suspend=0 failed_suspend_late=0 failed_suspend_noirq=0 failed_resume=0 failed_resume_early=0 failed_resume_noirq=0 last_failed_step=<empty> last_failed_dev=<empty> last_failed_errno=0
+CPUIDLE: present=no driver=none governor=none
+RTC0: name='s2mps23-acpm-rtc firmware:power-management:pmic-main:s2mps23-rtc' wakealarm=yes wakeup_attr='enabled' alarmtimer=yes
+PLATFORM: exynos_pmu_bound=0 psci_system_suspend=yes watchdog=no wakeup_enabled_devs=8 policy=AllowSuspend=no
+SUMMARY: auto_wake_ready=yes blockers=no_cpuidle,no_watchdog,no_exynos_pmu_bind,userspace_no_suspend
+```
+
+Standalone hardware `wakealarm` verification (while awake, `now=1797180907`, target `1797180912` = `+5s`):
+- `/proc/driver/rtc`: `alarm_IRQ: yes` while armed -> `alarm_IRQ: no` after firing.
+- `/proc/interrupts`: IRQ `94` (`GICv3 34 Level s2mps23-pmic`) `0 -> 1`; IRQ `99` (`s2mps2x-pmic 10 Edge s2mps23-rtc`) `0 -> 1`.
+- `/sys/kernel/debug/wakeup_sources`: `firmware:power-management:pmic-main:s2mps23-rtc` `active_count=3`, `event_count=4`; `alarmtimer.2.auto` attached under `/sys/bus/platform/drivers/alarmtimer/`.
+
+### `pm_test` Dry-Runs & Real `freeze` Cycle
+
+| Step | `/sys/power/pm_test` | Outcome | `suspend_stats` after step | Key kernel log observations |
+| --- | --- | --- | --- | --- |
+| Dry-run 1 | `freezer` | `PASS` (returned after 5s wait) | `success=1 fail=0` | `PM: suspend entry (s2idle)` -> `Freezing user space processes` -> `Waiting for 5 second(s)` -> `PM: suspend exit` |
+| Dry-run 2 | `devices` | Aborted `-EIO` (`-5`) in ~2.6s (no hang) | `success=1 fail=1 failed_suspend=1 failed_resume=1 last_failed_step=resume last_failed_dev=3-0048 last_failed_errno=-5` | `brcmfmac 0000:01:00.0: brcmf_pcie_pm_enter_D3: Timeout on response for entering D3 substate` (`-5`); abort-resume: `s6sy761 3-0048: s6sy761_resume returns -19`; `exynos-ufshc 13100000.ufs: __ufshcd_wl_resume: hibern8 exit failed 5` (recovered via `host_reset`) |
+| Dry-run 3 | `platform` | Aborted `-EIO` (`-5`) in ~4.5s (no hang) | `success=1 fail=2 failed_suspend=2 failed_resume=2 last_failed_step=resume last_failed_dev=3-0048 last_failed_errno=-5` | Same `brcmfmac` D3 timeout (`-5`), `s6sy761_resume` (`-19`), and `exynos-ufshc` hibern8 exit `5` + `host_reset` (`FAST series_B G_3 L_2`) |
+| Real cycle 1 (`wakealarm=now+90s`) | `none` | Aborted `-EIO` (`-5`) in ~4.3s before `s2idle_loop()` (no hang) | `success=1 fail=3 failed_suspend=3 failed_resume=3 last_failed_step=resume last_failed_dev=3-0048 last_failed_errno=-5` | `dpm_suspend()` aborted at `brcmf_pcie_pm_enter_D3` (`-5`) before entering `s2idle` / waiting for RTC alarm; `p3s-suspend-probe.sh` exited `141` (`SIGPIPE` on `head -n 40` under `pipefail` when >40 dmesg lines printed) |
+
+- **3x repeat alarm-wake & 10x `KEY_POWER` wake**:
+  - 3x repeat alarm-wake could not complete because real `echo freeze > /sys/power/state` aborts in `dpm_suspend()` (`brcmfmac` `-5`) before entering `s2idle_loop()` / `alarmtimer_suspend()`.
+  - 10x physical `KEY_POWER` wake (`--allow-manual-wake`) was skipped because this session runs unattended with no physical operator at the button (and `CONFIG_SUSPEND_FREEZER=y` freezes userspace `/dev/uinput`).
+
+### Post-Cycle Subsystem & Regression Status
+
+- **`boot_id` / `pstore`**: `boot_id=d1d2f204-0879-4069-935e-b14da7982018` unchanged (no reboot/rollback needed), `/sys/fs/pstore/` empty.
+- **Wi-Fi**: `wlp1s0` `UP`, `nmcli` `wlp1s0:connected:mindstorms` intact (default route `192.168.178.1`, IP `192.168.178.155`).
+- **USB gadget**: `/sys/kernel/config/usb_gadget/p3s/UDC = 10e00000.usb` intact (`ncm0`/`rndis0` present).
+- **Compositor / Display / Audio / Power key**: `greetd` (`613`), `keel` (`759`), `deck` (`818`), `rudder` (`1125`) alive; `p3s-rescue/scripts/p3s-acceptance.sh` **PASS 9/9** (`/var/tmp/p3s/p3s-acceptance-20261213T165554Z.log`).
+- **Touchscreen (`s6sy761 3-0048`)**: **DEGRADED after `dpm_suspend` abort** — `p3s-rescue/scripts/p3s-touch-accept.sh --skip-uinput` returned `3 pass / 1 fail` (`status=FAIL irq_delta=0 event_delta=0 proc_irq_delta=0`). Because regulators remain powered while `s6sy761_power_off()` disables the IRQ and `s6sy761_power_on()` expects `S6SY761_INFO_BOOT_COMPLETE`, `s6sy761_resume()` returned `-ENODEV` (`-19`) and returned early before `enable_irq(sdata->client->irq)`.
+- **`dmesg` errors**: `dmesg -T --level=err,crit,alert,emerg | wc -l` increased from `53` (baseline) to `216` (+163 lines from the 3 failed `dpm_suspend`/abort-resume cycles).
+- **Unit tests**: `test-s2mps23-rtc.sh` PASS; `test-suspend-probe.sh` PASS (`7 passed, 0 failed`). (`verify.sh` artifact/DTB checks fail on-device after reboot because `/tmp/p3s-out` tmpfs is cleared; rebuild intentionally skipped.)
+
+### Remaining Open Blockers (Next Steps)
+
+1. **`brcmfmac` / `exynos_pcie` suspend**: `brcmf_pcie_pm_enter_D3` times out (`-5`) while `exynos_pcie_suspend_noirq()`/`resume_noirq()` are no-ops on Exynos 2100.
+2. **`s6sy761` touch suspend/resume**: fails with `-ENODEV` (`-19`) and leaves touch IRQ disabled until `s2mps2x-acpm-regulator` / DT rail power-cycling or driver resume handling is aligned.
+3. **`exynos-ufshc` hibern8 exit on abort-resume**: fails hibern8 exit (`5`) and requires `host_reset` recovery.
+4. **Regulator suspend callbacks, pinctrl, CMU, PMU, cpuidle, and userspace policy**: still open (`s2mps2x-acpm-regulator` suspend opmodes & `regulator-state-mem`, Exynos 2100 pinctrl `.suspend`/`.resume`, `clk-exynos2100` `suspend_regs`, `samsung,exynos2100-pmu` bind + `cpuidle`, and `10-p3s-no-suspend.conf` kept intact).
