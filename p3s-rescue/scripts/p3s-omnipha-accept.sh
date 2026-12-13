@@ -170,6 +170,7 @@ REMOTE_ENV="${REMOTE_ENV} P3S_DISPLAY_WAKE_WAIT='${P3S_DISPLAY_WAKE_WAIT:-1}'"
 REMOTE_ENV="${REMOTE_ENV} P3S_EDITOR_CMD='${P3S_EDITOR_CMD:-/usr/bin/gnome-text-editor}'"
 REMOTE_ENV="${REMOTE_ENV} P3S_EDITOR_WAIT='${P3S_EDITOR_WAIT:-2}'"
 REMOTE_ENV="${REMOTE_ENV} P3S_TOUCH_SKIP_UINPUT='${TOUCH_SKIP_UINPUT}' P3S_TOUCH_ACCEPT_CMD='${P3S_TOUCH_ACCEPT_CMD:-}'"
+REMOTE_ENV="${REMOTE_ENV} P3S_NMCLI_CMD='${P3S_NMCLI_CMD:-}'"
 REMOTE_ENV="${REMOTE_ENV} P3S_OSK_GRIM_WAIT='${P3S_OSK_GRIM_WAIT:-1}'"
 REMOTE_ENV="${REMOTE_ENV} P3S_EXPECTED_KEEL_EXE='${P3S_EXPECTED_KEEL_EXE:-/usr/bin/keel}'"
 REMOTE_ENV="${REMOTE_ENV} P3S_EXPECTED_DECK_EXE='${P3S_EXPECTED_DECK_EXE:-/usr/libexec/deck}'"
@@ -389,6 +390,12 @@ init_bl=$(read_bl_power)
 wake_ran=0
 wlr_on_rc="n/a"
 uinput_wake_rc="n/a"
+NMCLI_BIN="${P3S_NMCLI_CMD:-nmcli}"
+wake_wifi_status="unverified"
+pre_wake_wifi=""
+if command -v "${NMCLI_BIN}" >/dev/null 2>&1; then
+	pre_wake_wifi=$("${NMCLI_BIN}" radio wifi 2>/dev/null | tr -d '\r\n ' || true)
+fi
 if [ "${init_enabled}" != "yes" ] || { [ -n "${init_bl}" ] && [ "${init_bl}" != "0" ]; }; then
 	wake_ran=1
 	if [ -n "${WAKE_CMD}" ]; then
@@ -403,9 +410,20 @@ if [ "${init_enabled}" != "yes" ] || { [ -n "${init_bl}" ] && [ "${init_bl}" != 
 		inject_uinput_wake_tap >/dev/null 2>&1 || uinput_wake_rc=$?
 	fi
 	sleep "${WAKE_WAIT}"
+	if [ "${pre_wake_wifi}" = "enabled" ] && command -v "${NMCLI_BIN}" >/dev/null 2>&1; then
+		post_wake_wifi=$("${NMCLI_BIN}" radio wifi 2>/dev/null | tr -d '\r\n ' || true)
+		if [ "${post_wake_wifi}" = "enabled" ]; then
+			wake_wifi_status="enabled"
+		else
+			"${NMCLI_BIN}" radio wifi on >/dev/null 2>&1 || true
+			wake_wifi_status="disabled_restored"
+		fi
+	fi
+elif [ -n "${pre_wake_wifi}" ]; then
+	wake_wifi_status="${pre_wake_wifi}"
 fi
-printf 'WAKE init_output=%s init_enabled=%s init_bl_power=%s wake_ran=%s wlr_on_rc=%s uinput_wake_rc=%s\n' \
-	"${init_out:-none}" "${init_enabled:-none}" "${init_bl:-none}" "${wake_ran}" "${wlr_on_rc}" "${uinput_wake_rc}"
+printf 'WAKE init_output=%s init_enabled=%s init_bl_power=%s wake_ran=%s wlr_on_rc=%s uinput_wake_rc=%s wifi_radio=%s\n' \
+	"${init_out:-none}" "${init_enabled:-none}" "${init_bl:-none}" "${wake_ran}" "${wlr_on_rc}" "${uinput_wake_rc}" "${wake_wifi_status}"
 
 echo "===WLR_RANDR==="
 if [ -n "${wl_disp}" ] && command -v wlr-randr >/dev/null 2>&1; then
@@ -788,10 +806,12 @@ bl_lines = [l.strip() for l in sections.get("BACKLIGHT", []) if l.strip()]
 bl_desc = "; ".join(bl_lines) if bl_lines else "none"
 bl_powers = [int(m.group(1)) for l in bl_lines for m in [re.search(r"\bbl_power=(\d+)\b", l)] if m]
 bl_off = any(p != 0 for p in bl_powers)
-if enabled_val == "yes" and not bl_off:
+wifi_wake_disabled = "wifi_radio=disabled_restored" in wake_info
+if enabled_val == "yes" and not bl_off and not wifi_wake_disabled:
     rec_pass("display_enabled_backlight", f"Enabled={enabled_val}; {bl_desc}; {wake_info}")
 else:
-    rec_fail("display_enabled_backlight", f"Enabled={enabled_val or 'missing'} (remained off/blanked after wake); {bl_desc}; {wake_info}")
+    why = "wake tap disabled Wi-Fi radio (restored)" if wifi_wake_disabled else "remained off/blanked after wake"
+    rec_fail("display_enabled_backlight", f"Enabled={enabled_val or 'missing'} ({why}); {bl_desc}; {wake_info}")
 
 # 4. p3s-touch-accept.sh result
 touch_lines = sections.get("TOUCH_ACCEPT", [])

@@ -49,6 +49,7 @@ NET_DIR="${P3S_TOUCH_NET_DIR:-/sys/class/net}"
 UINPUT_DEV="${P3S_TOUCH_UINPUT_DEV:-/dev/uinput}"
 DMESG_CMD="${P3S_TOUCH_DMESG_CMD:-dmesg}"
 LIBINPUT_CMD="${P3S_TOUCH_LIBINPUT_CMD:-libinput}"
+NMCLI_CMD="${P3S_TOUCH_NMCLI_CMD:-nmcli}"
 PYTHON_CMD="${P3S_TOUCH_PYTHON_CMD:-python3}"
 SELFTEST_READ_CMD="${P3S_TOUCH_SELFTEST_READ_CMD:-}"
 INJECT_CMD="${P3S_TOUCH_UINPUT_INJECT_CMD:-}"
@@ -179,6 +180,11 @@ if [ "${SKIP_UINPUT}" -eq 0 ]; then
 		TMP_LOG=$(mktemp "/tmp/p3s-touch-libinput.XXXXXX")
 		trap 'rm -f "${TMP_LOG}"' EXIT
 
+		PRE_WIFI_RADIO=""
+		if command -v "${NMCLI_CMD}" >/dev/null 2>&1; then
+			PRE_WIFI_RADIO=$("${NMCLI_CMD}" radio wifi 2>/dev/null | tr -d '\r\n ' || true)
+		fi
+
 		# Capture live libinput event stream before injecting synthetic touch sequence
 		timeout "${TIMEOUT_SECS}" stdbuf -oL "${LIBINPUT_CMD}" debug-events > "${TMP_LOG}" 2>&1 &
 		LIB_PID=$!
@@ -281,6 +287,16 @@ PYEOF
 			rec_fail "libinput-events-missing" "libinput debug-events did not observe synthetic touch sequence: $(tr '\n' '; ' < "${TMP_LOG}")"
 		fi
 		rm -f "${TMP_LOG}"
+
+		if [ "${PRE_WIFI_RADIO}" = "enabled" ] && command -v "${NMCLI_CMD}" >/dev/null 2>&1; then
+			POST_WIFI_RADIO=$("${NMCLI_CMD}" radio wifi 2>/dev/null | tr -d '\r\n ' || true)
+			if [ "${POST_WIFI_RADIO}" = "enabled" ]; then
+				rec_pass "Wi-Fi radio remained enabled after synthetic uinput touch"
+			else
+				"${NMCLI_CMD}" radio wifi on >/dev/null 2>&1 || true
+				rec_fail "wifi-radio-disabled" "synthetic uinput touch switched Wi-Fi radio to '${POST_WIFI_RADIO:-unknown}' (restored via nmcli)"
+			fi
+		fi
 	fi
 fi
 

@@ -51,7 +51,24 @@ EOF
 
 	cat > "${d}/bin/mock-inject" <<'EOF'
 #!/bin/sh
+if [ "${MOCK_WIFI_DISABLE_ON_INJECT:-0}" = "1" ] && [ -n "${MOCK_WIFI_STATE_FILE:-}" ]; then
+	echo "disabled" > "${MOCK_WIFI_STATE_FILE}"
+fi
 exit "${MOCK_INJECT_RC:-0}"
+EOF
+
+	echo "enabled" > "${d}/wifi_radio"
+	cat > "${d}/bin/mock-nmcli" <<'EOF'
+#!/bin/sh
+if [ "$1" = "radio" ] && [ "$2" = "wifi" ]; then
+	if [ "${3:-}" = "on" ]; then
+		echo "enabled" > "${MOCK_WIFI_STATE_FILE}"
+		exit 0
+	fi
+	cat "${MOCK_WIFI_STATE_FILE}"
+	exit 0
+fi
+exit 0
 EOF
 
 	cat > "${d}/bin/mock-libinput" <<'EOF'
@@ -68,13 +85,14 @@ cat <<'EOE'
 EOE
 sleep 0.5
 EOF
-	chmod 0755 "${d}/bin/mock-dmesg" "${d}/bin/mock-selftest" "${d}/bin/mock-inject" "${d}/bin/mock-libinput"
+	chmod 0755 "${d}/bin/mock-dmesg" "${d}/bin/mock-selftest" "${d}/bin/mock-inject" "${d}/bin/mock-libinput" "${d}/bin/mock-nmcli"
 }
 
 run_accept() {
 	local d="$1"; shift
 	MOCK_DMESG_FILE="${d}/dmesg.log" \
 	MOCK_PROC_IRQS="${d}/proc/interrupts" \
+	MOCK_WIFI_STATE_FILE="${d}/wifi_radio" \
 	P3S_TOUCH_I2C_DIR="${d}/sys/bus/i2c/devices" \
 	P3S_TOUCH_PROC_IRQS="${d}/proc/interrupts" \
 	P3S_TOUCH_PROC_NET_TCP="${d}/proc/net_tcp" \
@@ -82,6 +100,7 @@ run_accept() {
 	P3S_TOUCH_UINPUT_DEV="${d}/dev/uinput" \
 	P3S_TOUCH_DMESG_CMD="${d}/bin/mock-dmesg" \
 	P3S_TOUCH_LIBINPUT_CMD="${d}/bin/mock-libinput" \
+	P3S_TOUCH_NMCLI_CMD="${d}/bin/mock-nmcli" \
 	P3S_TOUCH_SELFTEST_READ_CMD="${d}/bin/mock-selftest" \
 	P3S_TOUCH_UINPUT_INJECT_CMD="${d}/bin/mock-inject" \
 	P3S_TOUCH_UINPUT_SETTLE="0" \
@@ -138,6 +157,18 @@ if bash -n "${ACCEPT_BIN}" && python3 -c "import struct; assert struct.calcsize(
 	ok "case 5: bash syntax valid and Python uinput aarch64 struct sizes match Linux UAPI"
 else
 	bad "case 5: syntax or uinput UAPI struct size mismatch"
+fi
+
+# Case 6: Negative control - synthetic uinput touch disables Wi-Fi -> detected and restored
+c6="${TEST_TMP}/c6"
+setup_env "${c6}"
+out=$(MOCK_WIFI_DISABLE_ON_INJECT=1 run_accept "${c6}" --timeout 2 2>&1)
+rc=$?
+restored_wifi=$(tr -d '\r\n ' < "${c6}/wifi_radio")
+if [ "${rc}" -ne 0 ] && printf '%s\n' "${out}" | grep -q 'wifi-radio-disabled' && [ "${restored_wifi}" = "enabled" ]; then
+	ok "case 6 (negative): Wi-Fi radio off after uinput touch detected and restored to enabled"
+else
+	bad "case 6 failed (rc=${rc}, restored=${restored_wifi}): ${out}"
 fi
 
 echo "### test-touch-accept summary: ${PASS} passed, ${FAIL} failed"
