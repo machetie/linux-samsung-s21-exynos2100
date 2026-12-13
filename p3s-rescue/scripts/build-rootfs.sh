@@ -35,6 +35,7 @@ SUITE="${P3S_DEBIAN_SUITE:-trixie}"
 MIRROR="${P3S_DEBIAN_MIRROR:-http://deb.debian.org/debian}"
 DEFAULT_OMNIPHA="${P3S_DEFAULT_OMNIPHA:-1}"
 OMNIPHA_DEBS_DIR="${P3S_OMNIPHA_DEBS_DIR:-$(p3s_mb011_path "build/omnipha-debs")}"
+FORCE_PIXMAN="${P3S_FORCE_PIXMAN:-0}"
 
 # shellcheck source=p3s-resolve-authkeys.sh
 . "${SCRIPT_DIR}/p3s-resolve-authkeys.sh"
@@ -216,7 +217,7 @@ if [ -f "${RESCUE_DIR}/mesa/build-mesa-g78-deb.sh" ]; then
     sudo -n chmod 0755 "${MNT}/usr/local/share/p3s-mesa/build-mesa-g78-deb.sh"
 fi
 
-# Install side-by-side Mali-G78 Mesa .deb (/opt/mesa-g78) when built; keep Phosh on Pixman until HW GLES2 passes
+# Install side-by-side Mali-G78 Mesa .deb (/opt/mesa-g78) when built (Panfrost GLES2 default; P3S_FORCE_PIXMAN=1 opts out)
 MESA_DEB="${P3S_MESA_DEB:-}"
 if [ -z "${MESA_DEB}" ]; then
     MESA_DEB=$(find "${RESCUE_DIR}/mesa/debs" -maxdepth 1 -type f -name 'p3s-mesa-g78_*_arm64.deb' 2>/dev/null | sort -V | tail -n1 || true)
@@ -231,11 +232,15 @@ elif [ "${P3S_REQUIRE_MESA_G78:-0}" = "1" ]; then
     exit 1
 fi
 
-# Keep Pixman forced for Phosh until hardware GLES2 acceptance passes on device (#13)
-sudo -n tee "${MNT}/etc/p3s-gpu-force-pixman" > /dev/null <<'EOF'
-# Keep Phosh on Pixman until hardware GLES2 is proven via p3s-gpu-accept (#13).
+# Default fresh rootfs to Panfrost GLES2; write /etc/p3s-gpu-force-pixman only when P3S_FORCE_PIXMAN=1 (#147)
+if [ "${FORCE_PIXMAN}" = "1" ]; then
+    sudo -n tee "${MNT}/etc/p3s-gpu-force-pixman" > /dev/null <<'EOF'
+# Explicit Pixman opt-out requested at rootfs build time (P3S_FORCE_PIXMAN=1).
 EOF
-sudo -n chmod 0644 "${MNT}/etc/p3s-gpu-force-pixman"
+    sudo -n chmod 0644 "${MNT}/etc/p3s-gpu-force-pixman"
+else
+    sudo -n rm -f "${MNT}/etc/p3s-gpu-force-pixman"
+fi
 
 sudo -n cp "${SCRIPT_DIR}/p3s-phosh-session" "${MNT}/usr/local/bin/p3s-phosh-session"
 sudo -n chmod 0755 "${MNT}/usr/local/bin/p3s-phosh-session"

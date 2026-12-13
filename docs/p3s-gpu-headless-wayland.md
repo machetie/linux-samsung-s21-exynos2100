@@ -124,23 +124,23 @@ wait "$PHOC_PID" 2>/dev/null || true
 rm -rf "$WL_TMP"
 ```
 
-## 3. Optional Phosh Mali-G78 Opt-In Switch (Pixman Remains Default)
+## 3. Phosh/Keel Mali-G78 Default & Pixman Recovery Switch (#147)
 
-By default, `p3s-rescue/scripts/build-rootfs.sh` creates
-`/etc/p3s-gpu-force-pixman`, so `/usr/local/bin/p3s-phosh-session` launches
-`phosh-session` with `WLR_RENDERER=pixman`, `LIBGL_ALWAYS_SOFTWARE=1`, and
-`GSK_RENDERER=cairo`.
-
-To manually opt in to hardware-accelerated `phoc` (`WLR_RENDERER=gles2` on
-`/dev/dri/renderD128` via `/opt/mesa-g78`) after passing `p3s-gpu-accept` and
-`glmark2-es2-wayland`:
+Fresh rootfs builds from `p3s-rescue/scripts/build-rootfs.sh` do **not** write
+`/etc/p3s-gpu-force-pixman` by default (set `P3S_FORCE_PIXMAN=1` at build time
+to opt out). Once `p3s-gpu-init --target 4` registers `/dev/dri/renderD128`,
+`/usr/local/bin/p3s-phosh-session` probes Mali-G78 via `/opt/mesa-g78` and
+launches the compositor with `WLR_RENDERER=gles2` and
+`WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128` (verified over a 15-minute UI +
+`glmark2-es2-wayland` soak in `#147`).
 
 1. Ensure `/usr/local/bin/p3s-phosh-session` on the device includes the
    `/opt/mesa-g78` library/vendor export block (present in `build-rootfs.sh`
    from commit `5b5816b30` / `10e92736a` onward; an earlier `v21` rootfs
    wrapper without `/opt/mesa-g78` would probe system Mesa, detect `llvmpipe`,
    and fall back to Pixman).
-2. Activate GPU stage 4 and remove `/etc/p3s-gpu-force-pixman`:
+2. On devices provisioned with an older rootfs that still carries
+   `/etc/p3s-gpu-force-pixman`, activate GPU stage 4 and remove the flag:
    ```sh
    p3s-gpu-init --target 4
    rm -f /etc/p3s-gpu-force-pixman /run/p3s-gpu-force-pixman
@@ -149,9 +149,9 @@ To manually opt in to hardware-accelerated `phoc` (`WLR_RENDERER=gles2` on
 3. **Automatic Pixman fallback:** `p3s-phosh-session` automatically falls back
    to Pixman whenever `/dev/dri/renderD128` is absent (such as on reboot before
    `p3s-gpu-init --target 4`), `dmesg` contains GPU faults, or the EGL probe
-   does not return `Panfrost`/`Mali`. If `phosh-session` exits non-zero or logs
+   does not return `Panfrost`/`Mali`. If the session exits non-zero or logs
    a GPU fault, `p3s-phosh-session` arms `/run/p3s-gpu-force-pixman`.
-4. **Revert to persistent Pixman default:**
+4. **Manual recovery / persistent Pixman opt-out:**
    ```sh
    touch /etc/p3s-gpu-force-pixman
    rm -f /run/p3s-gpu-force-pixman

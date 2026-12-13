@@ -53,6 +53,13 @@ if ! grep -qE 'psk=[A-Za-z0-9]{4,}|mindstorms' "${RESCUE_DIR}/scripts/build-root
 else
     bad "build-rootfs.sh contains hardcoded WLAN profile or PSK"
 fi
+if grep -q 'FORCE_PIXMAN="${P3S_FORCE_PIXMAN:-0}"' "${RESCUE_DIR}/scripts/build-rootfs.sh" \
+   && grep -q 'if \[ "${FORCE_PIXMAN}" = "1" \]' "${RESCUE_DIR}/scripts/build-rootfs.sh" \
+   && grep -q 'rm -f "${MNT}/etc/p3s-gpu-force-pixman"' "${RESCUE_DIR}/scripts/build-rootfs.sh"; then
+    ok "build-rootfs.sh omits /etc/p3s-gpu-force-pixman by default and gates opt-out on P3S_FORCE_PIXMAN=1 (#147)"
+else
+    bad "build-rootfs.sh must gate /etc/p3s-gpu-force-pixman on P3S_FORCE_PIXMAN=1 and remove stale flag by default"
+fi
 
 UD_SIM=$(mktemp -d)
 mkdir -p "${UD_SIM}/dev" "${UD_SIM}/sys/class/block/sda34" "${UD_SIM}/sys/class/block/sda13"
@@ -333,6 +340,29 @@ if P3S_DRM_DIR="${PH_SIM}/dri" \
 else
     bad "p3s-phosh-session Pixman fallback simulation failed"
 fi
+: > "${PH_SIM}/dri/renderD128"
+cat <<'EOF' > "${PH_SIM}/bin/timeout"
+#!/bin/sh
+echo "Mali-G78 (Panfrost)"
+EOF
+chmod 0755 "${PH_SIM}/bin/timeout"
+if PATH="${PH_SIM}/bin:${PATH}" \
+   P3S_DRM_DIR="${PH_SIM}/dri" \
+   P3S_PHOSH_SESSION_CMD="${PH_SIM}/bin/mock-phosh-session" \
+   P3S_OMNIPHA_FLAG="${PH_SIM}/no-such-flag" \
+   P3S_LOGGER_CMD=true P3S_SYSTEMCTL_CMD=true P3S_DBUS_UPDATE_CMD=true P3S_DMESG_CMD=true \
+   P3S_FORCE_FLAG="${PH_SIM}/run/force" P3S_PERSIST_FORCE_FLAG="${PH_SIM}/persist" \
+   P3S_CARD_WAIT_SECS=1 P3S_TEST_ENV_OUT="${PH_SIM}/gles2.out" \
+   LIBGL_ALWAYS_SOFTWARE=1 GSK_RENDERER=cairo \
+   sh "${MNT}/usr/local/bin/p3s-phosh-session" >/dev/null 2>&1 \
+   && grep -q '^WLR_RENDERER=gles2$' "${PH_SIM}/gles2.out" \
+   && grep -q "^WLR_RENDER_DRM_DEVICE=${PH_SIM}/dri/renderD128$" "${PH_SIM}/gles2.out" \
+   && grep -q '^LIBGL_ALWAYS_SOFTWARE=$' "${PH_SIM}/gles2.out" \
+   && grep -q '^GSK_RENDERER=$' "${PH_SIM}/gles2.out"; then
+    ok "p3s-phosh-session selects Panfrost gles2 on renderD128 when persistent Pixman flag is absent"
+else
+    bad "p3s-phosh-session Panfrost gles2 selection simulation failed"
+fi
 rm -rf "${PH_SIM}"
 if [ -x "${MNT}/usr/sbin/p3s-gadget-init" ] \
    && grep -q '172.16.42.2' "${MNT}/usr/sbin/p3s-gadget-init" \
@@ -379,11 +409,20 @@ fi
 if [ -x "${MNT}/usr/sbin/p3s-gpu-init" ] \
    && [ -r "${MNT}/usr/lib/p3s-gpu.sh" ] \
    && [ -x "${MNT}/usr/sbin/p3s-gpu-accept" ] \
-   && [ -f "${MNT}/etc/p3s-gpu-force-pixman" ] \
    && [ -x "${MNT}/usr/bin/glmark2-es2-wayland" ]; then
-    ok "GPU tools (p3s-gpu-init, p3s-gpu-accept, glmark2-es2-wayland) and /etc/p3s-gpu-force-pixman present"
+    if [ "${P3S_FORCE_PIXMAN:-0}" = "1" ]; then
+        if [ -f "${MNT}/etc/p3s-gpu-force-pixman" ]; then
+            ok "GPU tools present and /etc/p3s-gpu-force-pixman created for P3S_FORCE_PIXMAN=1"
+        else
+            bad "P3S_FORCE_PIXMAN=1 set but /etc/p3s-gpu-force-pixman missing in rootfs"
+        fi
+    elif [ ! -e "${MNT}/etc/p3s-gpu-force-pixman" ]; then
+        ok "GPU tools (p3s-gpu-init, p3s-gpu-accept, glmark2-es2-wayland) present and /etc/p3s-gpu-force-pixman absent by default (GLES2 on renderD128)"
+    else
+        bad "fresh rootfs must not contain /etc/p3s-gpu-force-pixman when P3S_FORCE_PIXMAN!=1"
+    fi
 else
-    bad "missing GPU tools, glmark2-es2-wayland, or /etc/p3s-gpu-force-pixman in rootfs"
+    bad "missing GPU tools (p3s-gpu-init, p3s-gpu-accept) or glmark2-es2-wayland in rootfs"
 fi
 if [ -f "${MNT}/opt/mesa-g78/lib/aarch64-linux-gnu/libgallium-25.0.7.so" ]; then
     if strings "${MNT}/opt/mesa-g78/lib/aarch64-linux-gnu/libgallium-25.0.7.so" | grep -x 'Mali-G78' >/dev/null \

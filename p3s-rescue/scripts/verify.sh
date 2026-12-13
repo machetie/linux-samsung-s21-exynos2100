@@ -1711,18 +1711,24 @@ else
 	bad "build-mesa-g78-deb.sh missing, not executable, or invalid syntax"
 fi
 if bash -n "${ROOTFS_BUILDER}" \
+   && bash -n "${SCRIPT_DIR}/verify-rootfs.sh" \
    && [ -x "${SCRIPT_DIR}/p3s-phosh-session" ] \
    && sh -n "${SCRIPT_DIR}/p3s-phosh-session" \
    && grep -q 'p3s-mesa-g78' "${ROOTFS_BUILDER}" \
-   && grep -q '/etc/p3s-gpu-force-pixman' "${ROOTFS_BUILDER}" \
+   && grep -q 'FORCE_PIXMAN="${P3S_FORCE_PIXMAN:-0}"' "${ROOTFS_BUILDER}" \
+   && grep -q 'if \[ "${FORCE_PIXMAN}" = "1" \]' "${ROOTFS_BUILDER}" \
+   && grep -q 'rm -f "${MNT}/etc/p3s-gpu-force-pixman"' "${ROOTFS_BUILDER}" \
+   && grep -q '\[ ! -e "${MNT}/etc/p3s-gpu-force-pixman" \]' "${SCRIPT_DIR}/verify-rootfs.sh" \
    && grep -q '/opt/mesa-g78/lib/aarch64-linux-gnu' "${SCRIPT_DIR}/p3s-phosh-session" \
+   && grep -q 'WLR_RENDERER=gles2' "${SCRIPT_DIR}/p3s-phosh-session" \
+   && grep -q '/run/p3s-gpu-force-pixman' "${SCRIPT_DIR}/p3s-phosh-session" \
    && grep -q '/etc/p3s-use-omnipha' "${SCRIPT_DIR}/p3s-phosh-session" \
    && grep -q 'P3S_OMNIPHA_TREE' "${ROOTFS_BUILDER}" \
    && grep -q 'glmark2-es2-wayland' "${ROOTFS_BUILDER}" \
    && grep -q 'p3s-gpu.sh' "${ROOTFS_BUILDER}"; then
-	ok "build-rootfs.sh installs p3s-mesa-g78 deb, glmark2-es2-wayland, p3s-gpu.sh, /opt/mesa-g78, optional /opt/omnipha, and preserves Pixman default"
+	ok "build-rootfs.sh + verify-rootfs.sh default to Panfrost gles2 (P3S_FORCE_PIXMAN=1 opt-out only) with /run auto-fallback intact"
 else
-	bad "build-rootfs.sh missing p3s-mesa-g78, glmark2-es2-wayland, p3s-gpu.sh, or Pixman-default safety wiring"
+	bad "build-rootfs.sh, verify-rootfs.sh, or p3s-phosh-session missing Panfrost-default / P3S_FORCE_PIXMAN gate / fallback wiring"
 fi
 if grep -q 'p3s-pcie-wlan.service' "${ROOTFS_BUILDER}" \
    && grep -q 'ExecStart=/usr/sbin/p3s-pcie-init --target 7' "${ROOTFS_BUILDER}" \
@@ -1737,13 +1743,63 @@ else
 	bad "build-rootfs.sh missing p3s-pcie-wlan.service, BCM4389 FW staging, NM placeholder, dconf-cli, or contains PSK"
 fi
 _neg_pix_rootfs=$(mktemp)
-grep -v 'p3s-gpu-force-pixman' "${ROOTFS_BUILDER}" > "${_neg_pix_rootfs}"
-if ! grep -q '/etc/p3s-gpu-force-pixman' "${_neg_pix_rootfs}"; then
-	ok "build-rootfs.sh Pixman-default negative control: removed force-pixman flag detected"
+grep -v 'P3S_FORCE_PIXMAN' "${ROOTFS_BUILDER}" > "${_neg_pix_rootfs}"
+if ! grep -q 'P3S_FORCE_PIXMAN' "${_neg_pix_rootfs}"; then
+	ok "build-rootfs.sh P3S_FORCE_PIXMAN gate negative control: removed env gate detected"
 else
-	bad "build-rootfs.sh Pixman-default negative control failed"
+	bad "build-rootfs.sh P3S_FORCE_PIXMAN gate negative control failed"
 fi
 rm -f "${_neg_pix_rootfs}"
+_ph_sim=$(mktemp -d)
+mkdir -p "${_ph_sim}/dri" "${_ph_sim}/bin" "${_ph_sim}/run"
+: > "${_ph_sim}/dri/card0"
+: > "${_ph_sim}/dri/renderD128"
+cat <<'EOF' > "${_ph_sim}/bin/mock-phosh-session"
+#!/bin/sh
+printf 'WLR_RENDERER=%s\nWLR_RENDER_DRM_DEVICE=%s\nLIBGL_ALWAYS_SOFTWARE=%s\nGSK_RENDERER=%s\n' \
+    "${WLR_RENDERER:-}" "${WLR_RENDER_DRM_DEVICE:-}" "${LIBGL_ALWAYS_SOFTWARE:-}" "${GSK_RENDERER:-}" > "${P3S_TEST_ENV_OUT}"
+EOF
+chmod 0755 "${_ph_sim}/bin/mock-phosh-session"
+cat <<'EOF' > "${_ph_sim}/bin/timeout"
+#!/bin/sh
+echo "Mali-G78 (Panfrost)"
+EOF
+chmod 0755 "${_ph_sim}/bin/timeout"
+if PATH="${_ph_sim}/bin:${PATH}" \
+   P3S_DRM_DIR="${_ph_sim}/dri" \
+   P3S_PHOSH_SESSION_CMD="${_ph_sim}/bin/mock-phosh-session" \
+   P3S_OMNIPHA_FLAG="${_ph_sim}/no-such-flag" \
+   P3S_LOGGER_CMD=true P3S_SYSTEMCTL_CMD=true P3S_DBUS_UPDATE_CMD=true P3S_DMESG_CMD=true \
+   P3S_FORCE_FLAG="${_ph_sim}/run/p3s-gpu-force-pixman" \
+   P3S_PERSIST_FORCE_FLAG="${_ph_sim}/no-persist-flag" \
+   P3S_CARD_WAIT_SECS=1 P3S_TEST_ENV_OUT="${_ph_sim}/gles2.out" \
+   LIBGL_ALWAYS_SOFTWARE=1 GSK_RENDERER=cairo \
+   sh "${SCRIPT_DIR}/p3s-phosh-session" >/dev/null 2>&1 \
+   && grep -q '^WLR_RENDERER=gles2$' "${_ph_sim}/gles2.out" \
+   && grep -q "^WLR_RENDER_DRM_DEVICE=${_ph_sim}/dri/renderD128$" "${_ph_sim}/gles2.out" \
+   && grep -q '^LIBGL_ALWAYS_SOFTWARE=$' "${_ph_sim}/gles2.out" \
+   && grep -q '^GSK_RENDERER=$' "${_ph_sim}/gles2.out"; then
+	ok "p3s-phosh-session selects Panfrost gles2 on renderD128 when persistent Pixman flag is absent"
+else
+	bad "p3s-phosh-session Panfrost gles2 simulation failed"
+fi
+: > "${_ph_sim}/run/p3s-gpu-force-pixman"
+if PATH="${_ph_sim}/bin:${PATH}" \
+   P3S_DRM_DIR="${_ph_sim}/dri" \
+   P3S_PHOSH_SESSION_CMD="${_ph_sim}/bin/mock-phosh-session" \
+   P3S_OMNIPHA_FLAG="${_ph_sim}/no-such-flag" \
+   P3S_LOGGER_CMD=true P3S_SYSTEMCTL_CMD=true P3S_DBUS_UPDATE_CMD=true P3S_DMESG_CMD=true \
+   P3S_FORCE_FLAG="${_ph_sim}/run/p3s-gpu-force-pixman" \
+   P3S_PERSIST_FORCE_FLAG="${_ph_sim}/no-persist-flag" \
+   P3S_CARD_WAIT_SECS=1 P3S_TEST_ENV_OUT="${_ph_sim}/fallback.out" \
+   sh "${SCRIPT_DIR}/p3s-phosh-session" >/dev/null 2>&1 \
+   && grep -q '^WLR_RENDERER=pixman$' "${_ph_sim}/fallback.out" \
+   && grep -q '^LIBGL_ALWAYS_SOFTWARE=1$' "${_ph_sim}/fallback.out"; then
+	ok "p3s-phosh-session preserves /run/p3s-gpu-force-pixman safety fallback when renderD128 is present"
+else
+	bad "p3s-phosh-session /run/p3s-gpu-force-pixman safety fallback simulation failed"
+fi
+rm -rf "${_ph_sim}"
 
 section "Omnipha /usr deb deployment, minimal GTK4 apps, and fresh rootfs defaults (#70)"
 for helper in p3s-apps-setup.sh deploy-omnipha-debs.sh test-apps-setup.sh test-deploy-omnipha-debs.sh; do

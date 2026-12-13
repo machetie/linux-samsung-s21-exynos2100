@@ -19,9 +19,11 @@ Consequently stock Mesa falls back to `llvmpipe`.
   cross-build chroot and outputs `p3s-mesa-g78_25.0.7-2+deb13u1+g78.1_arm64.deb`
   installing into `/opt/mesa-g78`.
 
-## Runtime Safety (Pixman Default Until HW GLES2 Is Proven)
+## Runtime Safety (Panfrost GLES2 Default With Automatic Pixman Fallback)
 
 `p3s-rescue/scripts/build-rootfs.sh` installs `p3s-mesa-g78_*.deb` when present in
-`p3s-rescue/mesa/debs/` (gitignored), while keeping `/etc/p3s-gpu-force-pixman`
-active so Phosh continues to start on Pixman until hardware GLES2 is validated
-with `p3s-gpu-accept` (`--target 4` + `/opt/mesa-g78` env overrides).
+`p3s-rescue/mesa/debs/` (gitignored) and leaves `/etc/p3s-gpu-force-pixman`
+unset by default so the compositor uses Panfrost `gles2` once `p3s-gpu-init --target 4`
+registers `/dev/dri/renderD128` (#147). Set `P3S_FORCE_PIXMAN=1` at rootfs build
+time to opt out persistently; `p3s-phosh-session` also retains automatic Pixman
+fallback via `/run/p3s-gpu-force-pixman` or when `/dev/dri/renderD128` is absent.
