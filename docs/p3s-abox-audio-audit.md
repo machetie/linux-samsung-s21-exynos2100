@@ -1304,6 +1304,15 @@ Read-only mainline DT/driver/clock/pinctrl audit of whether any vendor-free host
 3. **Regression tests (`p3s-rescue/scripts/test-oot-module-build.sh`):**
    - Uses an injected fake `make` binary (`P3S_OOT_MAKE_CMD`) so every guard failure verifies both non-zero exit and zero `make` invocations (any removed guard fails loudly). Covers CLI checks, `M == O` (direct, symlink alias, nested), `source -> .` in `M` and `module-src`, generated wrapper `Makefile` in `M`, repo-tree `M`/`O`, `--dry-run` side-effect-free command output, and clean source staging (`ALL_TESTS_PASSED (12)`).
 
+### 32.21 PATH-level `make` guard (`#149`)
+
+1. **Follow-up incident (`#149`, `2026-12-13 15:54 UTC`):**
+   - Running raw `make -C /tmp/p3s-out-v97/kbuild M=/tmp/p3s-s2mps23-probe-mod ... modules` against an extmod dir with `KBUILD_EXTMOD = KBUILD_EXTMOD_OUTPUT` and `source -> .` bypassed `p3s-oot-module-build.sh` and re-triggered unbounded `Makefile.build obj=.` recursion (`476+` processes).
+2. **PATH-level wrapper (`p3s-rescue/scripts/p3s-make-guard` + `p3s-rescue/scripts/make-guard-bin/make`):**
+   - **Rule:** Always use `p3s-rescue/scripts/p3s-oot-module-build.sh` for OOT modules; raw `make -C ... M=...` is refused when unsafe.
+   - Placing `p3s-rescue/scripts/make-guard-bin` first in `PATH` intercepts `make` calls carrying both `-C` and `M=`, refuses self-referential `source` symlinks, `M == output` overlaps, and `KBUILD_EXTMOD == KBUILD_EXTMOD_OUTPUT` wrappers (`exit 1`, zero `make` spawned), and passes normal in-tree builds, non-`M=` `make` calls, and safe OOT builds through to `/usr/bin/make`.
+   - Covered by `p3s-rescue/scripts/test-make-guard.sh` and wired into `p3s-rescue/scripts/verify.sh` (see `p3s-rescue/README.md`).
+
 
 
 

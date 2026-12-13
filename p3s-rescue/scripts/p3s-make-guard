@@ -1,0 +1,226 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# P3S_MAKE_GUARD_SHIM
+#
+# p3s-make-guard — PATH-level `make` shim preventing unbounded Kbuild
+# Makefile.build recursion (fork bomb) on unsafe out-of-tree module builds
+# (#137, #149).
+#
+# Usage (recommended: place make-guard-bin first in PATH for worker sessions):
+#   export PATH="/path/to/repo/p3s-rescue/scripts/make-guard-bin:${PATH}"
+#
+# Or symlink directly into a bin directory ahead of /usr/bin in PATH:
+#   ln -sf /path/to/repo/p3s-rescue/scripts/p3s-make-guard ~/.local/bin/make
+#
+# Behavior:
+#   - Inspects `make` calls carrying BOTH `-C <dir>` (or `--directory`) and `M=<dir>`.
+#   - Refuses (exit 1) before executing real `make` if:
+#       1. `<M>/source` is a symlink pointing into `<M>` (e.g. `source -> .`),
+#       2. `<M>` equals or overlaps `-C` / `O=` / `KBUILD_OUTPUT` build output dir,
+#       3. `KBUILD_EXTMOD == KBUILD_EXTMOD_OUTPUT` would result (`MO == M`,
+#          `<M>/Makefile` contains a `KBUILD_EXTMOD_OUTPUT` wrapper, or `-C` is a
+#          Kbuild output wrapper dir without a separate `MO=`).
+#   - Passes all other `make` calls (no `-C`+`M=`, normal in-tree kernel builds,
+#     Kbuild internal sub-makes, and safe OOT builds) straight to real `make`.
+#
+# Helper options when invoked directly as `p3s-make-guard`:
+#   --shim-dir    Print directory containing the `make` symlink for PATH
+#   -h, --help    Show this help
+#
+# Environment overrides (testing):
+#   P3S_MAKE_GUARD_REAL_MAKE   Explicit path to underlying `make` binary
+
+set -euo pipefail
+
+SELF_PATH="$0"
+SELF_REAL=$(realpath -e -- "${SELF_PATH}" 2>/dev/null || readlink -f -- "${SELF_PATH}" 2>/dev/null || printf '%s' "${SELF_PATH}")
+SELF_NAME=$(basename -- "${SELF_PATH}")
+
+if [ "${SELF_NAME}" = "p3s-make-guard" ] && [ $# -eq 1 ]; then
+	case "$1" in
+	-h|--help)
+		sed -n '2,32p' "$0"
+		exit 0
+		;;
+	--shim-dir)
+		printf '%s/make-guard-bin\n' "$(cd -- "$(dirname -- "${SELF_REAL}")" && pwd)"
+		exit 0
+		;;
+	esac
+fi
+
+find_real_make() {
+	if [ -n "${P3S_MAKE_GUARD_REAL_MAKE:-}" ]; then
+		if [ -x "${P3S_MAKE_GUARD_REAL_MAKE}" ] && [ ! -d "${P3S_MAKE_GUARD_REAL_MAKE}" ]; then
+			printf '%s\n' "${P3S_MAKE_GUARD_REAL_MAKE}"
+			return 0
+		fi
+		echo "ERROR: P3S_MAKE_GUARD_REAL_MAKE is not executable: ${P3S_MAKE_GUARD_REAL_MAKE}" >&2
+		return 127
+	fi
+
+	local old_ifs="${IFS}"
+	local dir cand cand_real
+	IFS=':'
+	for dir in ${PATH:-}; do
+		[ -n "${dir}" ] || dir='.'
+		cand="${dir%/}/make"
+		if [ -x "${cand}" ] && [ ! -d "${cand}" ]; then
+			cand_real=$(realpath -e -- "${cand}" 2>/dev/null || readlink -f -- "${cand}" 2>/dev/null || printf '%s' "${cand}")
+			if [ "${cand_real}" != "${SELF_REAL}" ] && ! cmp -s "${cand_real}" "${SELF_REAL}" 2>/dev/null; then
+				IFS="${old_ifs}"
+				printf '%s\n' "${cand}"
+				return 0
+			fi
+		fi
+	done
+	IFS="${old_ifs}"
+
+	if [ -x /usr/bin/make ]; then
+		cand_real=$(realpath -e -- /usr/bin/make 2>/dev/null || printf '/usr/bin/make')
+		if [ "${cand_real}" != "${SELF_REAL}" ]; then
+			printf '/usr/bin/make\n'
+			return 0
+		fi
+	fi
+
+	echo "ERROR: real make binary not found in PATH" >&2
+	return 127
+}
+
+HAVE_C=0
+HAVE_M=0
+C_DIR=""
+M_DIR=""
+O_DIR=""
+MO_DIR=""
+END_OPTS=0
+
+args=("$@")
+argc=${#args[@]}
+idx=0
+while [ "${idx}" -lt "${argc}" ]; do
+	arg="${args[$idx]}"
+	if [ "${END_OPTS}" -eq 0 ]; then
+		case "${arg}" in
+		--)
+			END_OPTS=1
+			idx=$((idx + 1))
+			continue
+			;;
+		-C|--directory)
+			if [ $((idx + 1)) -lt "${argc}" ]; then
+				HAVE_C=1
+				C_DIR="${args[$((idx + 1))]}"
+				idx=$((idx + 2))
+				continue
+			fi
+			;;
+		-C*)
+			HAVE_C=1
+			C_DIR="${arg#-C}"
+			idx=$((idx + 1))
+			continue
+			;;
+		--directory=*)
+			HAVE_C=1
+			C_DIR="${arg#--directory=}"
+			idx=$((idx + 1))
+			continue
+			;;
+		esac
+	fi
+
+	case "${arg}" in
+	M=*)
+		M_DIR="${arg#M=}"
+		if [ -n "${M_DIR}" ]; then
+			HAVE_M=1
+		else
+			HAVE_M=0
+		fi
+		;;
+	O=*)
+		O_DIR="${arg#O=}"
+		;;
+	MO=*)
+		MO_DIR="${arg#MO=}"
+		;;
+	esac
+	idx=$((idx + 1))
+done
+
+if [ "${HAVE_C}" -ne 1 ] || [ "${HAVE_M}" -ne 1 ]; then
+	REAL_MAKE=$(find_real_make)
+	exec "${REAL_MAKE}" "$@"
+fi
+
+resolve_against_c() {
+	local base="$1"
+	local p="$2"
+	if [ -z "${p}" ]; then
+		printf ''
+	elif [[ "${p}" == /* ]]; then
+		realpath -m -- "${p}"
+	else
+		realpath -m -- "${base}/${p}"
+	fi
+}
+
+is_same_or_subpath() {
+	local cand="$1"
+	local base="$2"
+	[ -n "${cand}" ] && [ -n "${base}" ] && { [ "${cand}" = "${base}" ] || [[ "${cand}" == "${base}/"* ]]; }
+}
+
+C_REAL=$(realpath -m -- "${C_DIR}")
+M_REAL=$(resolve_against_c "${C_REAL}" "${M_DIR}")
+O_RAW="${O_DIR:-${KBUILD_OUTPUT:-}}"
+MO_RAW="${MO_DIR:-${KBUILD_EXTMOD_OUTPUT:-}}"
+O_REAL=$(resolve_against_c "${C_REAL}" "${O_RAW}")
+MO_REAL=$(resolve_against_c "${C_REAL}" "${MO_RAW}")
+
+refuse() {
+	local reason="$1"
+	echo "ERROR: p3s-make-guard refused unsafe make invocation (-C '${C_REAL}' M='${M_REAL}'): ${reason}" >&2
+	echo "HINT: always use p3s-rescue/scripts/p3s-oot-module-build.sh -O <kbuild_dir> -M <mod_out_dir> <mod_src_dir> modules" >&2
+	exit 1
+}
+
+# 1. Reject self-referential `source` symlink in M (e.g. `source -> .`).
+if [ -L "${M_REAL}/source" ]; then
+	raw_src_link=$(readlink -- "${M_REAL}/source" || true)
+	resolved_src_link=$(realpath -m -- "${M_REAL}/source" || true)
+	if [ "${raw_src_link}" = "." ] || [ "${raw_src_link}" = "./" ] \
+	   || is_same_or_subpath "${resolved_src_link}" "${M_REAL}" \
+	   || is_same_or_subpath "${M_REAL}" "${resolved_src_link}"; then
+		refuse "M dir contains self-referential symlink 'source -> ${raw_src_link}'"
+	fi
+fi
+
+# 2. Reject M == build output dir (-C equality, or O= / KBUILD_OUTPUT equality/overlap).
+if [ "${M_REAL}" = "${C_REAL}" ]; then
+	refuse "M dir equals -C directory (${C_REAL})"
+fi
+if [ -n "${O_REAL}" ] && { is_same_or_subpath "${M_REAL}" "${O_REAL}" || is_same_or_subpath "${O_REAL}" "${M_REAL}"; }; then
+	refuse "M dir equals or overlaps build output dir O (${O_REAL})"
+fi
+
+# 3. Reject conditions where KBUILD_EXTMOD == KBUILD_EXTMOD_OUTPUT would result.
+if [ -n "${MO_REAL}" ] && { is_same_or_subpath "${M_REAL}" "${MO_REAL}" || is_same_or_subpath "${MO_REAL}" "${M_REAL}"; }; then
+	refuse "KBUILD_EXTMOD == KBUILD_EXTMOD_OUTPUT (M equals or overlaps MO=${MO_REAL})"
+fi
+if [ -f "${M_REAL}/Makefile" ] && grep -qE 'KBUILD_EXTMOD_OUTPUT[[:space:]]*=' "${M_REAL}/Makefile"; then
+	refuse "M/Makefile contains KBUILD_EXTMOD_OUTPUT Kbuild wrapper"
+fi
+if [ -f "${C_REAL}/Makefile" ] && grep -qE '^[[:space:]]*export[[:space:]]+KBUILD_OUTPUT[[:space:]]*=' "${C_REAL}/Makefile"; then
+	if is_same_or_subpath "${M_REAL}" "${C_REAL}" || is_same_or_subpath "${C_REAL}" "${M_REAL}"; then
+		refuse "M dir equals or overlaps Kbuild output dir -C (${C_REAL})"
+	fi
+	if [ -z "${MO_REAL}" ]; then
+		refuse "-C (${C_REAL}) is a Kbuild output dir without separate MO=; KBUILD_EXTMOD == KBUILD_EXTMOD_OUTPUT would result"
+	fi
+fi
+
+REAL_MAKE=$(find_real_make)
+exec "${REAL_MAKE}" "$@"
