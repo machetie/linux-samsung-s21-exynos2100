@@ -71,6 +71,7 @@
 /* Lux coefficients from AMS/Samsung TSL2510 reference implementation (x1024) */
 #define TSL2510_LUX_COEF_A		61ULL
 #define TSL2510_LUX_COEF_B		45ULL
+#define TSL2510_CW_RATIO_MAX_Q10	(15ULL << 10)
 
 static const char * const tsl2510_regulators[] = {
 	"vdd",
@@ -176,24 +177,24 @@ static int tsl2510_configure_als(struct i2c_client *client)
 					 TSL2510_ENABLE_PON | TSL2510_ENABLE_AEN);
 }
 
-static u32 tsl2510_normalize_adc(u16 raw, bool scaled, u8 gain_idx)
+static u64 tsl2510_normalize_adc(u16 raw, bool scaled, u8 gain_idx)
 {
-	u32 val = scaled ? raw : ((u32)raw << 4);
+	u64 val = scaled ? raw : ((u64)raw << 4);
 
-	if (gain_idx == 0)
-		return val << 1;
-
-	return val >> (gain_idx - 1);
+	/*
+	 * Normalize to Q11 relative to gain index 1 (i.e. << 12 >> gain_idx) so
+	 * high-gain dim readings retain full ADC precision before ratio/lux math.
+	 */
+	return (val << 12) >> gain_idx;
 }
 
 static int tsl2510_read_als(struct tsl2510_data *data, u16 *raw_clear, u16 *raw_wb,
-			    u32 *norm_clear_256, u32 *lux)
+			    u32 *norm_clear_256, u64 *ulux)
 {
 	struct i2c_client *client = data->client;
 	u8 buf[4];
 	u8 als_status, als_status2, gain0, gain1;
-	u32 adc0_20bit, norm0, norm1;
-	u64 cw_ratio, lux_num;
+	u64 norm0_q11, norm1_q11, cw_q10, coeff_q10, scaled_lux;
 	int status2, ret, tries;
 
 	for (tries = 0; tries < 15; tries++) {
@@ -230,34 +231,36 @@ static int tsl2510_read_als(struct tsl2510_data *data, u16 *raw_clear, u16 *raw_
 	gain0 = min_t(u8, als_status2 & 0x0f, TSL2510_MAX_GAIN_IDX);
 	gain1 = min_t(u8, (als_status2 >> 4) & 0x0f, TSL2510_MAX_GAIN_IDX);
 
-	adc0_20bit = (als_status & TSL2510_ALS_STATUS_DATA0_SCALED) ?
-		     *raw_clear : ((u32)*raw_clear << 4);
-	/* Keep 8 fractional bits relative to 2x gain so dim light remains nonzero */
-	*norm_clear_256 = (u32)(((u64)adc0_20bit << 8) >> gain0);
+	norm0_q11 = tsl2510_normalize_adc(*raw_clear,
+					  als_status & TSL2510_ALS_STATUS_DATA0_SCALED,
+					  gain0);
+	norm1_q11 = tsl2510_normalize_adc(*raw_wb,
+					  als_status & TSL2510_ALS_STATUS_DATA1_SCALED,
+					  gain1);
 
-	norm0 = tsl2510_normalize_adc(*raw_clear,
-				      als_status & TSL2510_ALS_STATUS_DATA0_SCALED,
-				      gain0);
-	norm1 = tsl2510_normalize_adc(*raw_wb,
-				      als_status & TSL2510_ALS_STATUS_DATA1_SCALED,
-				      gain1);
+	/* Expose 8 fractional bits relative to gain index 0 (Q7 at gain index 1) */
+	*norm_clear_256 = (u32)(norm0_q11 >> 4);
 
-	if (norm1 == 0) {
-		cw_ratio = 15;
-	} else {
-		cw_ratio = norm0 / norm1;
-		if (cw_ratio > 15)
-			cw_ratio = 15;
+	if (norm0_q11 == 0) {
+		*ulux = 0;
+		return 0;
 	}
 
-	if (cw_ratio == 0 && norm1 > 0)
-		lux_num = (u64)norm0 * (div_u64(TSL2510_LUX_COEF_A * norm0, norm1) +
-					TSL2510_LUX_COEF_B);
+	/* Preserve Q10 C/W ratio continuously across D1 >= D0 without truncating */
+	if (norm1_q11 == 0)
+		cw_q10 = TSL2510_CW_RATIO_MAX_Q10;
 	else
-		lux_num = (u64)norm0 * (TSL2510_LUX_COEF_A * cw_ratio +
-					TSL2510_LUX_COEF_B);
+		cw_q10 = min_t(u64, div64_u64(norm0_q11 << 10, norm1_q11),
+			       TSL2510_CW_RATIO_MAX_Q10);
 
-	*lux = (u32)(lux_num >> 10);
+	coeff_q10 = TSL2510_LUX_COEF_A * cw_q10 + (TSL2510_LUX_COEF_B << 10);
+	/*
+	 * norm0_q11 * coeff_q10 has scale 2^(11 + 10 + 10) = 2^31 per lux.
+	 * Convert to micro-lux using 1000000 / 2^31 = 15625 / 2^25 in two steps
+	 * to stay well below U64_MAX at full scale.
+	 */
+	scaled_lux = (norm0_q11 * coeff_q10) >> 8;
+	*ulux = (scaled_lux * 15625ULL) >> 17;
 	return 0;
 }
 
@@ -267,11 +270,12 @@ static int tsl2510_read_raw(struct iio_dev *indio_dev,
 {
 	struct tsl2510_data *data = iio_priv(indio_dev);
 	u16 raw_clear, raw_wb;
-	u32 norm_clear_256, lux;
+	u32 norm_clear_256, rem;
+	u64 ulux;
 	int ret;
 
 	mutex_lock(&data->lock);
-	ret = tsl2510_read_als(data, &raw_clear, &raw_wb, &norm_clear_256, &lux);
+	ret = tsl2510_read_als(data, &raw_clear, &raw_wb, &norm_clear_256, &ulux);
 	mutex_unlock(&data->lock);
 	if (ret < 0)
 		return ret;
@@ -295,8 +299,9 @@ static int tsl2510_read_raw(struct iio_dev *indio_dev,
 	case IIO_CHAN_INFO_PROCESSED:
 		if (chan->type != IIO_LIGHT)
 			return -EINVAL;
-		*val = (int)lux;
-		return IIO_VAL_INT;
+		*val = (int)div_u64_rem(ulux, 1000000U, &rem);
+		*val2 = (int)rem;
+		return IIO_VAL_INT_PLUS_MICRO;
 	default:
 		return -EINVAL;
 	}
