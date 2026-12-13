@@ -118,6 +118,7 @@ require_cfg() {
 }
 
 for s in ARCH_EXYNOS ARM64_VA_BITS_48 BUILTIN_DTB BUILTIN_DTB_FORCE INITRAMFS_FORCE CMDLINE_FORCE \
+         SUSPEND SUSPEND_FREEZER PM_SLEEP PM_GENERIC_DOMAINS PM_GENERIC_DOMAINS_SLEEP \
          EXYNOS_ACPM_PROTOCOL REGULATOR_S2MPS2X_ACPM EXYNOS_PM_DOMAINS \
          PINCTRL_SAMSUNG PINCTRL_EXYNOS_ARM64 \
          USB_GADGET USB_CONFIGFS USB_CONFIGFS_NCM USB_CONFIGFS_RNDIS \
@@ -131,6 +132,12 @@ for s in ARCH_EXYNOS ARM64_VA_BITS_48 BUILTIN_DTB BUILTIN_DTB_FORCE INITRAMFS_FO
          P3S_DIAG IKCONFIG IKCONFIG_PROC; do
 	require_cfg "$s" y
 done
+if grep -q '^CONFIG_SUSPEND=y$' "${REPO_DIR}/arch/arm64/configs/p3s_rescue_defconfig" \
+   && grep -q '^CONFIG_PM_GENERIC_DOMAINS=y$' "${REPO_DIR}/arch/arm64/configs/p3s_rescue_defconfig"; then
+	ok "p3s_rescue_defconfig explicitly pins CONFIG_SUSPEND=y and CONFIG_PM_GENERIC_DOMAINS=y"
+else
+	bad "p3s_rescue_defconfig missing explicit CONFIG_SUSPEND=y or CONFIG_PM_GENERIC_DOMAINS=y"
+fi
 require_cfg ARM64_TEXT_OFFSET "0x80000"
 require_cfg BUILTIN_DTB_NAME "exynos/exynos2100-p3s"
 require_cfg BUILTIN_DTB_COMPAT "samsung,p3s"
