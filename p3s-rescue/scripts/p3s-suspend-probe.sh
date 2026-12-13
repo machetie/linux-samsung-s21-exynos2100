@@ -255,6 +255,13 @@ else
 	RTC_WAKEALARM_PRESENT="no"
 fi
 RTC_WAKEUP=$(read_trimmed "${RTC0_DIR}/device/power/wakeup")
+RTC_ALARMTIMER="no"
+for at in "${RTC0_DIR}/device"/alarmtimer.* "${SYS_ROOT}/bus/platform/drivers/alarmtimer"/alarmtimer.*; do
+	if [ -e "${at}" ]; then
+		RTC_ALARMTIMER="yes"
+		break
+	fi
+done
 
 WATCHDOG_PRESENT="no"
 for wd in "${DEV_ROOT}"/watchdog*; do
@@ -302,7 +309,9 @@ if [ -d "${SYS_ROOT}/devices" ]; then
 fi
 
 AUTO_WAKE_READY="no"
-if [ "${RTC_WAKEALARM_PRESENT}" = "yes" ] || [ "${PM_TEST}" != "absent" ] || [ "${WATCHDOG_PRESENT}" = "yes" ]; then
+if { [ "${RTC_WAKEALARM_PRESENT}" = "yes" ] && [ "${RTC_WAKEUP}" = "enabled" ]; } \
+   || [ "${PM_TEST}" != "absent" ] \
+   || [ "${WATCHDOG_PRESENT}" = "yes" ]; then
 	AUTO_WAKE_READY="yes"
 fi
 
@@ -316,6 +325,9 @@ add_blocker() {
 }
 [ "${CPUIDLE_PRESENT}" = "no" ] && add_blocker "no_cpuidle"
 [ "${RTC_WAKEALARM_PRESENT}" = "no" ] && add_blocker "no_rtc_wakealarm"
+if [ "${RTC_WAKEALARM_PRESENT}" = "yes" ] && [ "${RTC_WAKEUP}" != "enabled" ]; then
+	add_blocker "rtc_wakeup_disabled"
+fi
 [ "${PM_TEST}" = "absent" ] && add_blocker "no_pm_test"
 [ "${WATCHDOG_PRESENT}" = "no" ] && add_blocker "no_watchdog"
 [ "${PMU_BOUND}" -eq 0 ] && add_blocker "no_exynos_pmu_bind"
@@ -344,7 +356,7 @@ print_report() {
 	echo "SYS_POWER: state='${POWER_STATE}' mem_sleep='${MEM_SLEEP}' wakeup_count='${WAKEUP_COUNT}' pm_test='${PM_TEST}'"
 	echo "SUSPEND_STATS: ${STATS_LINE}"
 	echo "CPUIDLE: present=${CPUIDLE_PRESENT} driver=${CPUIDLE_DRIVER} governor=${CPUIDLE_GOVERNOR}"
-	echo "RTC0: name='${RTC_NAME}' wakealarm=${RTC_WAKEALARM_PRESENT} wakeup_attr='${RTC_WAKEUP}'"
+	echo "RTC0: name='${RTC_NAME}' wakealarm=${RTC_WAKEALARM_PRESENT} wakeup_attr='${RTC_WAKEUP}' alarmtimer=${RTC_ALARMTIMER}"
 	echo "PLATFORM: exynos_pmu_bound=${PMU_BOUND} psci_system_suspend=${PSCI_SYSTEM_SUSPEND} watchdog=${WATCHDOG_PRESENT} wakeup_enabled_devs=${WAKE_DEV_ENABLED} policy=${NO_SUSPEND_POLICY}"
 	echo "SUMMARY: auto_wake_ready=${AUTO_WAKE_READY} blockers=${BLOCKERS}"
 }
@@ -371,7 +383,7 @@ if [ -n "${PM_TEST_LEVEL}" ]; then
 	PM_TEST_PATH_ACTIVE="${POWER_DIR}/pm_test"
 	printf '%s\n' "${PM_TEST_LEVEL}" > "${PM_TEST_PATH_ACTIVE}"
 	HAVE_GUARD=1
-elif [ "${RTC_WAKEALARM_PRESENT}" = "yes" ] && [ -w "${RTC0_DIR}/wakealarm" ]; then
+elif [ "${RTC_WAKEALARM_PRESENT}" = "yes" ] && [ "${RTC_WAKEUP}" = "enabled" ] && [ -w "${RTC0_DIR}/wakealarm" ]; then
 	NOW_EPOCH=$(date +%s)
 	printf '0\n' > "${RTC0_DIR}/wakealarm"
 	printf '%s\n' "$((NOW_EPOCH + WAKE_SECS))" > "${RTC0_DIR}/wakealarm"
@@ -415,6 +427,11 @@ fi
 
 if [ "${WRITE_RC}" -ne 0 ] || [ "${FAIL_AFTER}" != "${FAIL_BEFORE}" ]; then
 	echo "SUSPEND_TRY_RESULT=FAIL state=${TARGET_STATE} write_rc=${WRITE_RC} success_before=${SUCCESS_BEFORE} success_after=${SUCCESS_AFTER} fail_before=${FAIL_BEFORE} fail_after=${FAIL_AFTER} step='${LAST_STEP}' dev='${LAST_DEV}' errno=${LAST_ERRNO}" >&2
+	exit 1
+fi
+
+if [ -z "${PM_TEST_LEVEL}" ] && [ "${SUCCESS_AFTER}" -le "${SUCCESS_BEFORE}" ]; then
+	echo "SUSPEND_TRY_RESULT=FAIL state=${TARGET_STATE} reason=success_count_did_not_increment success_before=${SUCCESS_BEFORE} success_after=${SUCCESS_AFTER}" >&2
 	exit 1
 fi
 

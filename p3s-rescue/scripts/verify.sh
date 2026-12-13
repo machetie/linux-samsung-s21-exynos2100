@@ -118,7 +118,7 @@ require_cfg() {
 }
 
 for s in ARCH_EXYNOS ARM64_VA_BITS_48 BUILTIN_DTB BUILTIN_DTB_FORCE INITRAMFS_FORCE CMDLINE_FORCE \
-         SUSPEND SUSPEND_FREEZER PM_SLEEP PM_GENERIC_DOMAINS PM_GENERIC_DOMAINS_SLEEP \
+         SUSPEND SUSPEND_FREEZER PM_SLEEP PM_DEBUG PM_GENERIC_DOMAINS PM_GENERIC_DOMAINS_SLEEP \
          EXYNOS_ACPM_PROTOCOL REGULATOR_S2MPS2X_ACPM EXYNOS_PM_DOMAINS \
          PINCTRL_SAMSUNG PINCTRL_EXYNOS_ARM64 \
          USB_GADGET USB_CONFIGFS USB_CONFIGFS_NCM USB_CONFIGFS_RNDIS \
@@ -133,8 +133,9 @@ for s in ARCH_EXYNOS ARM64_VA_BITS_48 BUILTIN_DTB BUILTIN_DTB_FORCE INITRAMFS_FO
 	require_cfg "$s" y
 done
 if grep -q '^CONFIG_SUSPEND=y$' "${REPO_DIR}/arch/arm64/configs/p3s_rescue_defconfig" \
+   && grep -q '^CONFIG_PM_DEBUG=y$' "${REPO_DIR}/arch/arm64/configs/p3s_rescue_defconfig" \
    && grep -q '^CONFIG_PM_GENERIC_DOMAINS=y$' "${REPO_DIR}/arch/arm64/configs/p3s_rescue_defconfig"; then
-	ok "p3s_rescue_defconfig explicitly pins CONFIG_SUSPEND=y and CONFIG_PM_GENERIC_DOMAINS=y"
+	ok "p3s_rescue_defconfig explicitly pins CONFIG_SUSPEND=y, CONFIG_PM_DEBUG=y, and CONFIG_PM_GENERIC_DOMAINS=y"
 else
 	bad "p3s_rescue_defconfig missing explicit CONFIG_SUSPEND=y or CONFIG_PM_GENERIC_DOMAINS=y"
 fi
@@ -2360,7 +2361,7 @@ else
 	bad "vmlinux missing s2mps23_acpm_key driver symbols"
 fi
 
-section "S2MPS23 PMIC RTC via ACPM (#143)"
+section "S2MPS23 PMIC RTC via ACPM (#143/#148)"
 require_cfg RTC_CLASS y
 require_cfg RTC_HCTOSYS y
 require_cfg RTC_SYSTOHC y
@@ -2368,16 +2369,33 @@ require_cfg RTC_INTF_SYSFS y
 require_cfg RTC_INTF_PROC y
 require_cfg RTC_INTF_DEV y
 require_cfg RTC_DRV_S2MPS23_ACPM y
-if grep -q 's2mps23-rtc' "${OUTDIR}/verify-dtb.dts" \
-   && grep -q 'compatible = "samsung,s2mps23-acpm-rtc"' "${OUTDIR}/verify-dtb.dts"; then
-	ok "DTB wires &main_pmic/s2mps23-rtc (samsung,s2mps23-acpm-rtc)"
+if python3 - "${OUTDIR}/verify-dtb.dts" <<'PYEOF'
+import re, sys
+dts = open(sys.argv[1]).read()
+mpmic = re.search(r"pmic-main\s*\{(.*?)\n\t\t\t\};", dts, re.S)
+assert mpmic, "missing pmic-main node"
+pmic_blk = mpmic.group(1)
+assert "interrupt-controller;" in pmic_blk, "pmic-main missing interrupt-controller"
+mrtc = re.search(r"s2mps23-rtc\s*\{([^}]*)\}", pmic_blk, re.S)
+assert mrtc, "missing s2mps23-rtc node"
+rtc_blk = mrtc.group(1)
+assert 'compatible = "samsung,s2mps23-acpm-rtc";' in rtc_blk
+assert re.search(r"interrupts = <0x0*a\b", rtc_blk), f"missing RTCA0 hwirq 10 in {rtc_blk}"
+assert "wakeup-source;" in rtc_blk
+PYEOF
+then
+	ok "DTB wires &main_pmic interrupt-controller and s2mps23-rtc (RTCA0 hwirq 10 + wakeup-source)"
 else
-	bad "DTB S2MPS23 RTC node mismatch"
+	bad "DTB S2MPS23 RTC alarm/wakeup node mismatch"
 fi
 if grep -q "s2mps23_rtc_probe" "${OUTDIR}/verify-vmlinux.syms" \
    && grep -q "s2mps23_rtc_read_time" "${OUTDIR}/verify-vmlinux.syms" \
-   && grep -q "s2mps23_rtc_set_time" "${OUTDIR}/verify-vmlinux.syms"; then
-	ok "vmlinux includes s2mps23_rtc probe/read_time/set_time symbols"
+   && grep -q "s2mps23_rtc_set_time" "${OUTDIR}/verify-vmlinux.syms" \
+   && grep -q "s2mps23_rtc_read_alarm" "${OUTDIR}/verify-vmlinux.syms" \
+   && grep -q "s2mps23_rtc_set_alarm" "${OUTDIR}/verify-vmlinux.syms" \
+   && grep -q "s2mps23_rtc_alarm_irq_enable" "${OUTDIR}/verify-vmlinux.syms" \
+   && grep -q "s2mps23_rtc_alarm_irq" "${OUTDIR}/verify-vmlinux.syms"; then
+	ok "vmlinux includes s2mps23_rtc time, alarm, and IRQ symbols"
 else
 	bad "vmlinux missing s2mps23_rtc driver symbols"
 fi

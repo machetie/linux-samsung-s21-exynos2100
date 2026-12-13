@@ -54,6 +54,8 @@ struct s2mps23_acpm_key {
 	unsigned int type;
 	unsigned int code;
 	int irq;
+	int irq_fall;
+	int irq_rise;
 };
 
 static int s2mps23_acpm_read(struct s2mps23_acpm_key *priv, u8 type, u8 reg, u8 *val)
@@ -97,6 +99,26 @@ static irqreturn_t s2mps23_acpm_key_irq_thread(int irq, void *data)
 	unsigned int ibi = 0;
 	u8 int1, status1 = 0;
 	int ret;
+
+	if (priv->irq_fall > 0 && priv->irq_rise > 0) {
+		ret = s2mps23_acpm_read(priv, S2MPS23_ACPM_TYPE_PMIC,
+					S2MPS23_PMIC_REG_STATUS1, &status1);
+		if (ret) {
+			dev_err_ratelimited(priv->dev, "failed to read STATUS1: %d\n", ret);
+			return IRQ_HANDLED;
+		}
+		if (irq == priv->irq_rise) {
+			s2mps23_report_pwron(priv, 1);
+			if (!(status1 & S2MPS23_STATUS1_PWRON))
+				s2mps23_report_pwron(priv, 0);
+		} else {
+			s2mps23_report_pwron(priv, 0);
+			if (status1 & S2MPS23_STATUS1_PWRON)
+				s2mps23_report_pwron(priv, 1);
+		}
+		pm_wakeup_event(priv->dev, 100);
+		return IRQ_HANDLED;
+	}
 
 	s2mps23_vgpio_clear_pending(priv);
 
@@ -249,17 +271,29 @@ static int s2mps23_acpm_key_probe(struct platform_device *pdev)
 	if (IS_ERR(priv->acpm))
 		return dev_err_probe(dev, PTR_ERR(priv->acpm), "failed to get ACPM\n");
 
-	priv->vgpio_i3c = syscon_regmap_lookup_by_phandle(dev->of_node, "samsung,vgpio-i3c");
-	if (IS_ERR(priv->vgpio_i3c))
-		return dev_err_probe(dev, PTR_ERR(priv->vgpio_i3c), "missing vgpio-i3c syscon\n");
+	priv->irq_fall = platform_get_irq_byname_optional(pdev, "pwronf");
+	if (priv->irq_fall < 0 && priv->irq_fall != -ENXIO)
+		return priv->irq_fall;
+	priv->irq_rise = platform_get_irq_byname_optional(pdev, "pwronr");
+	if (priv->irq_rise < 0 && priv->irq_rise != -ENXIO)
+		return priv->irq_rise;
 
-	priv->vgpio_pend = syscon_regmap_lookup_by_phandle(dev->of_node, "samsung,sysreg-vgpio2ap");
-	if (IS_ERR(priv->vgpio_pend))
-		return dev_err_probe(dev, PTR_ERR(priv->vgpio_pend), "missing sysreg-vgpio2ap syscon\n");
+	if (priv->irq_fall <= 0 || priv->irq_rise <= 0) {
+		priv->irq_fall = 0;
+		priv->irq_rise = 0;
 
-	priv->irq = platform_get_irq(pdev, 0);
-	if (priv->irq < 0)
-		return priv->irq;
+		priv->vgpio_i3c = syscon_regmap_lookup_by_phandle(dev->of_node, "samsung,vgpio-i3c");
+		if (IS_ERR(priv->vgpio_i3c))
+			return dev_err_probe(dev, PTR_ERR(priv->vgpio_i3c), "missing vgpio-i3c syscon\n");
+
+		priv->vgpio_pend = syscon_regmap_lookup_by_phandle(dev->of_node, "samsung,sysreg-vgpio2ap");
+		if (IS_ERR(priv->vgpio_pend))
+			return dev_err_probe(dev, PTR_ERR(priv->vgpio_pend), "missing sysreg-vgpio2ap syscon\n");
+
+		priv->irq = platform_get_irq(pdev, 0);
+		if (priv->irq < 0)
+			return priv->irq;
+	}
 
 	ret = s2mps23_acpm_key_parse_dt(dev, priv, &label, &wakeup);
 	if (ret)
@@ -283,6 +317,42 @@ static int s2mps23_acpm_key_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to register input device\n");
 
+	if (priv->irq_fall > 0 && priv->irq_rise > 0) {
+		u8 pmic_id = 0, status1 = 0;
+
+		ret = s2mps23_acpm_read(priv, S2MPS23_ACPM_TYPE_COMMON,
+					S2MPS23_COMMON_REG_PMICID, &pmic_id);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to read PMIC ID\n");
+
+		ret = s2mps23_acpm_read(priv, S2MPS23_ACPM_TYPE_PMIC,
+					S2MPS23_PMIC_REG_STATUS1, &status1);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to read STATUS1\n");
+
+		s2mps23_report_pwron(priv, !!(status1 & S2MPS23_STATUS1_PWRON));
+		dev_info(priv->dev, "S2MPS23 power key ready (pmic_id=0x%02x, code=%u)\n",
+			 pmic_id, priv->code);
+
+		device_init_wakeup(dev, wakeup);
+
+		ret = devm_request_threaded_irq(dev, priv->irq_fall, NULL,
+						s2mps23_acpm_key_irq_thread,
+						IRQF_ONESHOT, "s2mps23-pwrkey", priv);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to request fall IRQ %d\n",
+					     priv->irq_fall);
+
+		ret = devm_request_threaded_irq(dev, priv->irq_rise, NULL,
+						s2mps23_acpm_key_irq_thread,
+						IRQF_ONESHOT, "s2mps23-pwrkey", priv);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to request rise IRQ %d\n",
+					     priv->irq_rise);
+
+		return 0;
+	}
+
 	ret = s2mps23_acpm_key_init_hw(priv);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to initialize S2MPS23 IRQ/key\n");
@@ -302,8 +372,14 @@ static int s2mps23_acpm_key_suspend(struct device *dev)
 {
 	struct s2mps23_acpm_key *priv = dev_get_drvdata(dev);
 
-	if (device_may_wakeup(dev))
-		enable_irq_wake(priv->irq);
+	if (device_may_wakeup(dev)) {
+		if (priv->irq_fall > 0 && priv->irq_rise > 0) {
+			enable_irq_wake(priv->irq_fall);
+			enable_irq_wake(priv->irq_rise);
+		} else {
+			enable_irq_wake(priv->irq);
+		}
+	}
 
 	return 0;
 }
@@ -312,8 +388,14 @@ static int s2mps23_acpm_key_resume(struct device *dev)
 {
 	struct s2mps23_acpm_key *priv = dev_get_drvdata(dev);
 
-	if (device_may_wakeup(dev))
-		disable_irq_wake(priv->irq);
+	if (device_may_wakeup(dev)) {
+		if (priv->irq_fall > 0 && priv->irq_rise > 0) {
+			disable_irq_wake(priv->irq_fall);
+			disable_irq_wake(priv->irq_rise);
+		} else {
+			disable_irq_wake(priv->irq);
+		}
+	}
 
 	return 0;
 }

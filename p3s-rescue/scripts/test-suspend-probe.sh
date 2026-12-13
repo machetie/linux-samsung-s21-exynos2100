@@ -148,6 +148,7 @@ ok "--try-suspend mem --pm-test devices writes state and restores pm_test=none"
 F4="${TMPDIR_ROOT}/f4"
 build_fixture "${F4}"
 : > "${F4}/sys/class/rtc/rtc0/wakealarm"
+printf 'enabled\n' > "${F4}/sys/class/rtc/rtc0/device/power/wakeup"
 WRITER_FAIL="${TMPDIR_ROOT}/mock-writer-fail"
 cat > "${WRITER_FAIL}" <<EOF
 #!/bin/sh
@@ -173,12 +174,48 @@ grep -qE '^[0-9]+$' "${F4}/sys/class/rtc/rtc0/wakealarm" || fail "expected epoch
 grep -q "SUSPEND_TRY_RESULT=FAIL state=freeze write_rc=1 .*fail_before=0 fail_after=1 step='suspend' dev='pci:0000:01:00.0' errno=-5" <<< "${OUT4}" || fail "expected failure metadata: ${OUT4}"
 ok "--try-suspend freeze programs wakealarm and surfaces failed_step/dev/errno on error"
 
-# 6. Defconfig and verify.sh suspend assertions stay intact
+# 6. Defconfig and verify.sh suspend + PM_DEBUG assertions stay intact
 grep -q '^CONFIG_SUSPEND=y$' "${DEFCONFIG}" || fail "p3s_rescue_defconfig missing CONFIG_SUSPEND=y"
+grep -q '^CONFIG_PM_DEBUG=y$' "${DEFCONFIG}" || fail "p3s_rescue_defconfig missing CONFIG_PM_DEBUG=y"
 grep -q '^CONFIG_PM_GENERIC_DOMAINS=y$' "${DEFCONFIG}" || fail "p3s_rescue_defconfig missing CONFIG_PM_GENERIC_DOMAINS=y"
-for sym in SUSPEND SUSPEND_FREEZER PM_SLEEP PM_GENERIC_DOMAINS PM_GENERIC_DOMAINS_SLEEP; do
+for sym in SUSPEND SUSPEND_FREEZER PM_SLEEP PM_DEBUG PM_GENERIC_DOMAINS PM_GENERIC_DOMAINS_SLEEP; do
 	grep -q "${sym}" "${VERIFY_SH}" || fail "verify.sh missing suspend check for ${sym}"
 done
-ok "p3s_rescue_defconfig and verify.sh assert suspend config"
+ok "p3s_rescue_defconfig and verify.sh assert suspend + PM_DEBUG config"
+
+# 7. Real wakealarm + PM_DEBUG report + successful freeze cycle increments suspend_stats/success
+F5="${TMPDIR_ROOT}/f5"
+build_fixture "${F5}"
+: > "${F5}/sys/class/rtc/rtc0/wakealarm"
+printf 'enabled\n' > "${F5}/sys/class/rtc/rtc0/device/power/wakeup"
+mkdir -p "${F5}/sys/bus/platform/drivers/alarmtimer/alarmtimer.0.auto"
+printf '[none] freezer devices platform processors core\n' > "${F5}/sys/power/pm_test"
+sed -i 's/^# CONFIG_PM_DEBUG is not set$/CONFIG_PM_DEBUG=y/' "${F5}/proc/config"
+OUT5_RPT=$("${TARGET}" \
+	--sys-root "${F5}/sys" \
+	--proc-root "${F5}/proc" \
+	--etc-root "${F5}/etc" \
+	--dev-root "${F5}/dev" \
+	--config "${F5}/proc/config")
+grep -q "RTC0: name='s2mps23-acpm-rtc' wakealarm=yes wakeup_attr='enabled' alarmtimer=yes" <<< "${OUT5_RPT}" || fail "unexpected wake-ready RTC0 line: ${OUT5_RPT}"
+grep -q 'SUMMARY: auto_wake_ready=yes ' <<< "${OUT5_RPT}" || fail "expected auto_wake_ready=yes: ${OUT5_RPT}"
+! grep -qE 'no_rtc_wakealarm|no_pm_test|rtc_wakeup_disabled' <<< "${OUT5_RPT}" || fail "unexpected wake blocker in ${OUT5_RPT}"
+
+WRITER_PASS="${TMPDIR_ROOT}/mock-writer-pass"
+cat > "${WRITER_PASS}" <<EOF
+#!/bin/sh
+printf '%s\n' "\$1" > "\$2"
+printf '1\n' > "${F5}/sys/power/suspend_stats/success"
+EOF
+chmod +x "${WRITER_PASS}"
+OUT5=$(P3S_DMESG_CMD="${MOCK_DMESG}" P3S_STATE_WRITER="${WRITER_PASS}" "${TARGET}" \
+	--try-suspend freeze \
+	--wake-secs 10 \
+	--sys-root "${F5}/sys" \
+	--proc-root "${F5}/proc" \
+	--etc-root "${F5}/etc" \
+	--dev-root "${F5}/dev")
+grep -q '^SUSPEND_TRY_RESULT=PASS state=freeze success_before=0 success_after=1 fail_after=0$' <<< "${OUT5}" || fail "expected PASS result: ${OUT5}"
+ok "wakealarm + PM_DEBUG report and freeze success path verified"
 
 echo "Summary: ${PASS} passed, 0 failed"

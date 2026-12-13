@@ -94,15 +94,52 @@ int mock_of_property_read_u32(const struct device_node *np,
 #define of_property_read_u32 mock_of_property_read_u32
 EOF
 
+cat > "${INC_DIR}/linux/interrupt.h" <<'EOF'
+#pragma once
+#include <linux/device.h>
+typedef int irqreturn_t;
+#define IRQ_NONE 0
+#define IRQ_HANDLED 1
+#define IRQF_ONESHOT 0x2000
+typedef irqreturn_t (*irq_handler_t)(int, void *);
+int mock_devm_request_threaded_irq(struct device *dev, unsigned int irq,
+				   irq_handler_t handler,
+				   irq_handler_t thread_fn,
+				   unsigned long irqflags,
+				   const char *devname, void *dev_id);
+#define devm_request_threaded_irq mock_devm_request_threaded_irq
+int mock_enable_irq_wake(unsigned int irq);
+int mock_disable_irq_wake(unsigned int irq);
+#define enable_irq_wake mock_enable_irq_wake
+#define disable_irq_wake mock_disable_irq_wake
+EOF
+
+cat > "${INC_DIR}/linux/pm.h" <<'EOF'
+#pragma once
+#include <linux/device.h>
+struct dev_pm_ops {
+	int (*suspend)(struct device *dev);
+	int (*resume)(struct device *dev);
+};
+#define DEFINE_SIMPLE_DEV_PM_OPS(name, suspend_fn, resume_fn) \
+	const struct dev_pm_ops name = { \
+		.suspend = suspend_fn, \
+		.resume = resume_fn, \
+	}
+#define pm_sleep_ptr(ptr) (ptr)
+EOF
+
 cat > "${INC_DIR}/linux/device.h" <<'EOF'
 #pragma once
 #include <linux/types.h>
 #include <linux/of.h>
 #define GFP_KERNEL 0
+struct dev_pm_ops;
 struct device {
 	struct device *parent;
 	struct device_node *of_node;
 	void *drvdata;
+	bool can_wakeup;
 };
 void *mock_devm_kzalloc(struct device *dev, size_t size, int gfp);
 #define devm_kzalloc mock_devm_kzalloc
@@ -121,6 +158,17 @@ static inline int dev_err_probe(const struct device *dev, int err,
 	(void)fmt;
 	return err;
 }
+static inline int device_init_wakeup(struct device *dev, bool enable)
+{
+	dev->can_wakeup = enable;
+	return 0;
+}
+static inline bool device_may_wakeup(struct device *dev)
+{
+	return dev->can_wakeup;
+}
+void mock_pm_wakeup_event(struct device *dev, unsigned int msec);
+#define pm_wakeup_event mock_pm_wakeup_event
 EOF
 
 cat > "${INC_DIR}/linux/platform_device.h" <<'EOF'
@@ -134,11 +182,14 @@ static inline void platform_set_drvdata(struct platform_device *pdev,
 {
 	dev_set_drvdata(&pdev->dev, data);
 }
+int mock_platform_get_irq_optional(struct platform_device *pdev, unsigned int num);
+#define platform_get_irq_optional mock_platform_get_irq_optional
 struct platform_driver {
 	int (*probe)(struct platform_device *);
 	struct {
 		const char *name;
 		const struct of_device_id *of_match_table;
+		const struct dev_pm_ops *pm;
 	} driver;
 };
 #define module_platform_driver(drv) \
@@ -176,9 +227,21 @@ struct rtc_time {
 	int tm_isdst;
 };
 
+#define RTC_IRQF 0x80
+#define RTC_AF   0x20
+
+struct rtc_wkalrm {
+	unsigned char enabled;
+	unsigned char pending;
+	struct rtc_time time;
+};
+
 struct rtc_class_ops {
 	int (*read_time)(struct device *, struct rtc_time *);
 	int (*set_time)(struct device *, struct rtc_time *);
+	int (*read_alarm)(struct device *, struct rtc_wkalrm *);
+	int (*set_alarm)(struct device *, struct rtc_wkalrm *);
+	int (*alarm_irq_enable)(struct device *, unsigned int enabled);
 };
 
 struct rtc_device {
@@ -192,6 +255,7 @@ struct rtc_device {
 struct rtc_device *devm_rtc_allocate_device(struct device *dev);
 int devm_rtc_register_device(struct rtc_device *rtc);
 int rtc_valid_tm(struct rtc_time *tm);
+void rtc_update_irq(struct rtc_device *rtc, unsigned long num, unsigned long events);
 EOF
 
 cp "${REPO_ROOT}/include/linux/firmware/samsung/exynos-acpm-protocol.h" \
@@ -228,6 +292,64 @@ static bool rtc_allocated;
 static bool rtc_registered;
 static bool acpm_return_err;
 static int acpm_err_code = -EPROBE_DEFER;
+static int mock_irq_num = 105;
+static irq_handler_t registered_thread_fn;
+static void *registered_irq_dev_id;
+static unsigned int registered_irq;
+static int wake_enable_count;
+static unsigned long rtc_irq_updates;
+static unsigned long pm_wakeup_events;
+
+int mock_platform_get_irq_optional(struct platform_device *pdev, unsigned int num)
+{
+	(void)pdev;
+	(void)num;
+	return mock_irq_num;
+}
+
+int mock_devm_request_threaded_irq(struct device *dev, unsigned int irq,
+				   irq_handler_t handler,
+				   irq_handler_t thread_fn,
+				   unsigned long irqflags,
+				   const char *devname, void *dev_id)
+{
+	(void)dev;
+	(void)handler;
+	(void)irqflags;
+	(void)devname;
+	registered_irq = irq;
+	registered_thread_fn = thread_fn;
+	registered_irq_dev_id = dev_id;
+	return 0;
+}
+
+int mock_enable_irq_wake(unsigned int irq)
+{
+	assert(irq == registered_irq);
+	wake_enable_count++;
+	return 0;
+}
+
+int mock_disable_irq_wake(unsigned int irq)
+{
+	assert(irq == registered_irq);
+	wake_enable_count--;
+	return 0;
+}
+
+void mock_pm_wakeup_event(struct device *dev, unsigned int msec)
+{
+	(void)dev;
+	(void)msec;
+	pm_wakeup_events++;
+}
+
+void rtc_update_irq(struct rtc_device *rtc, unsigned long num, unsigned long events)
+{
+	assert(rtc == &mock_rtc_dev);
+	assert(num == 1 && (events & (RTC_IRQF | RTC_AF)) == (RTC_IRQF | RTC_AF));
+	rtc_irq_updates++;
+}
 
 void mock_usleep_range(unsigned long min, unsigned long max)
 {
@@ -391,11 +513,11 @@ static void reset_hw(void)
 
 	memset(pmic_regs, 0, sizeof(pmic_regs));
 	memset(pmic_write_forbidden, 0, sizeof(pmic_write_forbidden));
-	/* Protect WTSR_SMPL (0x01), CAPSEL (0x03), MSEC (0x04), and >= 0x0C */
+	/* Protect WTSR_SMPL (0x01), CAPSEL (0x03), MSEC (0x04), and >= 0x13 */
 	pmic_write_forbidden[0x01] = true;
 	pmic_write_forbidden[0x03] = true;
 	pmic_write_forbidden[0x04] = true;
-	for (i = 0x0C; i < 256; i++)
+	for (i = 0x13; i < 256; i++)
 		pmic_write_forbidden[i] = true;
 	write_log_cnt = 0;
 	usleep_calls = 0;
@@ -406,6 +528,13 @@ static void reset_hw(void)
 	rtc_allocated = false;
 	rtc_registered = false;
 	acpm_return_err = false;
+	mock_irq_num = 105;
+	registered_thread_fn = NULL;
+	registered_irq_dev_id = NULL;
+	registered_irq = 0;
+	wake_enable_count = 0;
+	rtc_irq_updates = 0;
+	pm_wakeup_events = 0;
 	last_acpm_chan = 999;
 	last_acpm_type = 255;
 	last_acpm_speedy = 255;
@@ -529,8 +658,10 @@ static void test_probe_and_ops(void)
 	/* Last update write triggered AUDR while keeping 0xA0 */
 	assert((pmic_regs[S2MPS23_RTC_REG_UPDATE] & 0xE8) == 0xA0);
 	assert(pmic_regs[S2MPS23_RTC_REG_UPDATE] == (0xA0 | S2MPS23_RTC_AUDR_MASK));
-	assert(!test_bit(RTC_FEATURE_ALARM, mock_rtc_dev.features));
+	assert(test_bit(RTC_FEATURE_ALARM, mock_rtc_dev.features));
 	assert(test_bit(RTC_FEATURE_NEED_WEEK_DAY, mock_rtc_dev.features));
+	assert(pdev.dev.can_wakeup);
+	assert(registered_irq == 105 && registered_thread_fn != NULL);
 	assert(mock_rtc_dev.range_min == RTC_TIMESTAMP_BEGIN_2000);
 	assert(mock_rtc_dev.range_max == RTC_TIMESTAMP_END_2099);
 
@@ -589,6 +720,65 @@ static void test_probe_and_ops(void)
 	inject_bulk_read_err = 0;
 	inject_write_err = -EIO;
 	assert(mock_rtc_dev.ops->set_time(&pdev.dev, &tm) == -EIO);
+
+	/* Test 5: Stale bootloader ALARM0 enable cleared at probe, set/read/enable/IRQ/PM ops */
+	reset_hw();
+	init_pdev_hierarchy(&pdev, &pmic_dev, &acpm_dev, &pmic_np, &acpm_np);
+	pmic_regs[S2MPS23_RTC_REG_CTRL] = S2MPS23_RTC_MODEL24_MASK;
+	pmic_regs[S2MPS23_RTC_REG_ALARM0_SEC] = 0x85;
+	pmic_regs[S2MPS23_RTC_REG_ALARM0_SEC + S2MPS23_RTC_IDX_MON] = 0x8c;
+	pmic_regs[S2MPS23_RTC_REG_ALARM0_SEC + S2MPS23_RTC_IDX_DAY] = 0x8d;
+	pmic_regs[S2MPS23_RTC_REG_ALARM0_SEC + S2MPS23_RTC_IDX_YEAR] = 0x9a;
+	assert(test_exported_driver->probe(&pdev) == 0);
+	{
+		struct rtc_wkalrm alrm;
+		memset(&alrm, 0, sizeof(alrm));
+		assert(mock_rtc_dev.ops->read_alarm(&pdev.dev, &alrm) == 0);
+		assert(alrm.enabled == 0);
+
+		alrm.enabled = 1;
+		alrm.time.tm_year = 126;
+		alrm.time.tm_mon = 11;
+		alrm.time.tm_mday = 13;
+		alrm.time.tm_wday = 0;
+		alrm.time.tm_hour = 16;
+		alrm.time.tm_min = 35;
+		alrm.time.tm_sec = 42;
+		assert(mock_rtc_dev.ops->set_alarm(&pdev.dev, &alrm) == 0);
+		assert(pmic_regs[S2MPS23_RTC_REG_UPDATE] == S2MPS23_RTC_AUDR_MASK);
+		assert(pmic_regs[S2MPS23_RTC_REG_ALARM0_SEC] == (42 | S2MPS23_RTC_ALARM_EN_MASK));
+		assert((pmic_regs[S2MPS23_RTC_REG_ALARM0_SEC + S2MPS23_RTC_IDX_WEEK] & S2MPS23_RTC_ALARM_EN_MASK) == 0);
+		assert(pmic_regs[S2MPS23_RTC_REG_ALARM0_SEC + S2MPS23_RTC_IDX_HOUR] == (16 | S2MPS23_RTC_HOUR_PM_MASK | S2MPS23_RTC_ALARM_EN_MASK));
+
+		memset(&alrm, 0, sizeof(alrm));
+		assert(mock_rtc_dev.ops->read_alarm(&pdev.dev, &alrm) == 0);
+		assert(alrm.enabled == 1);
+		assert(alrm.time.tm_hour == 16 && alrm.time.tm_min == 35 && alrm.time.tm_sec == 42);
+
+		assert(mock_rtc_dev.ops->alarm_irq_enable(&pdev.dev, 0) == 0);
+		assert(mock_rtc_dev.ops->read_alarm(&pdev.dev, &alrm) == 0);
+		assert(alrm.enabled == 0);
+		assert(mock_rtc_dev.ops->alarm_irq_enable(&pdev.dev, 1) == 0);
+		assert(mock_rtc_dev.ops->read_alarm(&pdev.dev, &alrm) == 0);
+		assert(alrm.enabled == 1);
+
+		assert(registered_thread_fn(registered_irq, registered_irq_dev_id) == IRQ_HANDLED);
+		assert(rtc_irq_updates == 1 && pm_wakeup_events == 1);
+
+		assert(test_exported_driver->driver.pm->suspend(&pdev.dev) == 0);
+		assert(wake_enable_count == 1);
+		assert(test_exported_driver->driver.pm->resume(&pdev.dev) == 0);
+		assert(wake_enable_count == 0);
+	}
+
+	/* Test 6: Missing IRQ (-ENXIO) disables RTC_FEATURE_ALARM */
+	reset_hw();
+	init_pdev_hierarchy(&pdev, &pmic_dev, &acpm_dev, &pmic_np, &acpm_np);
+	pmic_regs[S2MPS23_RTC_REG_CTRL] = S2MPS23_RTC_MODEL24_MASK;
+	mock_irq_num = -ENXIO;
+	assert(test_exported_driver->probe(&pdev) == 0);
+	assert(!test_bit(RTC_FEATURE_ALARM, mock_rtc_dev.features));
+	assert(!pdev.dev.can_wakeup);
 }
 
 int main(void)
@@ -600,7 +790,7 @@ int main(void)
 }
 EOF
 
-gcc -std=gnu11 -Wall -Wextra -Werror \
+gcc -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Werror \
 	-I"${INC_DIR}" -I"${REPO_ROOT}/drivers/rtc" \
 	"${TMPDIR_HOST}/test_rtc.c" -o "${TMPDIR_HOST}/test_rtc"
 "${TMPDIR_HOST}/test_rtc"

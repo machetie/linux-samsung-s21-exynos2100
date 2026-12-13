@@ -20,16 +20,35 @@
 
 #include <linux/bitfield.h>
 #include <linux/firmware/samsung/exynos-acpm-protocol.h>
+#include <linux/interrupt.h>
+#include <linux/irq.h>
+#include <linux/irqdomain.h>
+#include <linux/mfd/syscon.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
 #include <linux/regulator/of_regulator.h>
 
-#define S2MPS2X_ACPM_TYPE_PMIC	1
+#define S2MPS2X_ACPM_TYPE_COMMON	0
+#define S2MPS2X_ACPM_TYPE_PMIC		1
+
+#define S2MPS2X_COMMON_REG_IRQM		0x10
+#define S2MPS2X_PMIC_PM_IRQM		BIT(0)
+
+#define S2MPS2X_PMIC_REG_INT1		0x00
+#define S2MPS2X_PMIC_REG_INT1M		0x07
+#define S2MPS2X_NUM_IRQ_PMIC_REGS	7
+
+#define S2MPS2X_VGPIO_MONITOR_OFF	0x1704
+#define S2MPS2X_IBI0_PMIC_M		BIT(4)
+#define S2MPS2X_VGPIO_IPRIO_PEND_OFF	0x0290
+
 #define S2MPS2X_ENABLE_MASK	GENMASK(7, 6)
 #define S2MPS2X_OPMODE_OFF	0x0
 #define S2MPS2X_OPMODE_SUSPEND	0x1
@@ -58,10 +77,227 @@ struct s2mps2x_variant {
 };
 
 struct s2mps2x_ctx {
+	struct device *dev;
 	struct acpm_handle *acpm;
 	const struct s2mps2x_variant *var;
 	u8 *opmode;
+	struct regmap *vgpio_i3c;
+	struct regmap *vgpio_pend;
+	struct irq_domain *irq_domain;
+	struct mutex irq_lock;
+	u8 irq_masks[S2MPS2X_NUM_IRQ_PMIC_REGS];
+	u8 irq_masks_cur[S2MPS2X_NUM_IRQ_PMIC_REGS];
+	int irq;
 };
+
+static int s2mps2x_acpm_write(struct s2mps2x_ctx *ctx, u8 type, u8 reg, u8 val)
+{
+	return ctx->acpm->ops->pmic.write_reg(ctx->acpm, ctx->var->acpm_chan,
+					      type, reg, ctx->var->speedy, val);
+}
+
+static void s2mps2x_vgpio_clear_pending(struct s2mps2x_ctx *ctx)
+{
+	unsigned int pend = 0;
+
+	if (!regmap_read(ctx->vgpio_pend, S2MPS2X_VGPIO_IPRIO_PEND_OFF, &pend) && pend)
+		regmap_write(ctx->vgpio_pend, S2MPS2X_VGPIO_IPRIO_PEND_OFF, pend);
+}
+
+static void s2mps2x_irq_lock(struct irq_data *data)
+{
+	struct s2mps2x_ctx *ctx = irq_data_get_irq_chip_data(data);
+
+	mutex_lock(&ctx->irq_lock);
+}
+
+static void s2mps2x_irq_sync_unlock(struct irq_data *data)
+{
+	struct s2mps2x_ctx *ctx = irq_data_get_irq_chip_data(data);
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < S2MPS2X_NUM_IRQ_PMIC_REGS; i++) {
+		if (ctx->irq_masks[i] != ctx->irq_masks_cur[i]) {
+			ret = s2mps2x_acpm_write(ctx, S2MPS2X_ACPM_TYPE_PMIC,
+						 S2MPS2X_PMIC_REG_INT1M + i,
+						 ctx->irq_masks[i]);
+			if (!ret)
+				ctx->irq_masks_cur[i] = ctx->irq_masks[i];
+			else
+				dev_err_ratelimited(ctx->dev,
+						    "failed to sync INT%uM: %d\n",
+						    i + 1, ret);
+		}
+	}
+
+	mutex_unlock(&ctx->irq_lock);
+}
+
+static void s2mps2x_irq_mask(struct irq_data *data)
+{
+	struct s2mps2x_ctx *ctx = irq_data_get_irq_chip_data(data);
+
+	ctx->irq_masks[data->hwirq / 8] |= BIT(data->hwirq % 8);
+}
+
+static void s2mps2x_irq_unmask(struct irq_data *data)
+{
+	struct s2mps2x_ctx *ctx = irq_data_get_irq_chip_data(data);
+
+	ctx->irq_masks[data->hwirq / 8] &= ~BIT(data->hwirq % 8);
+}
+
+static int s2mps2x_irq_set_wake(struct irq_data *data, unsigned int on)
+{
+	struct s2mps2x_ctx *ctx = irq_data_get_irq_chip_data(data);
+
+	return irq_set_irq_wake(ctx->irq, on);
+}
+
+static struct irq_chip s2mps2x_irq_chip = {
+	.name			= "s2mps2x-pmic",
+	.irq_bus_lock		= s2mps2x_irq_lock,
+	.irq_bus_sync_unlock	= s2mps2x_irq_sync_unlock,
+	.irq_mask		= s2mps2x_irq_mask,
+	.irq_unmask		= s2mps2x_irq_unmask,
+	.irq_set_wake		= s2mps2x_irq_set_wake,
+};
+
+static int s2mps2x_irq_map(struct irq_domain *d, unsigned int virq,
+			   irq_hw_number_t hwirq)
+{
+	struct s2mps2x_ctx *ctx = d->host_data;
+
+	irq_set_chip_data(virq, ctx);
+	irq_set_chip_and_handler(virq, &s2mps2x_irq_chip, handle_edge_irq);
+	irq_set_nested_thread(virq, 1);
+	irq_set_noprobe(virq);
+	return 0;
+}
+
+static const struct irq_domain_ops s2mps2x_irq_domain_ops = {
+	.map	= s2mps2x_irq_map,
+	.xlate	= irq_domain_xlate_onetwocell,
+};
+
+static irqreturn_t s2mps2x_irq_thread(int irq, void *data)
+{
+	struct s2mps2x_ctx *ctx = data;
+	u8 irq_regs[S2MPS2X_NUM_IRQ_PMIC_REGS] = {};
+	unsigned int ibi = 0, i, bit, loop;
+	int ret;
+
+	for (loop = 0; loop < 4; loop++) {
+		s2mps2x_vgpio_clear_pending(ctx);
+
+		ret = regmap_read(ctx->vgpio_i3c, S2MPS2X_VGPIO_MONITOR_OFF, &ibi);
+		if (ret || !(ibi & S2MPS2X_IBI0_PMIC_M))
+			break;
+
+		ret = ctx->acpm->ops->pmic.bulk_read(ctx->acpm,
+						     ctx->var->acpm_chan,
+						     S2MPS2X_ACPM_TYPE_PMIC,
+						     S2MPS2X_PMIC_REG_INT1,
+						     ctx->var->speedy,
+						     S2MPS2X_NUM_IRQ_PMIC_REGS,
+						     irq_regs);
+		if (ret) {
+			dev_err_ratelimited(ctx->dev, "failed to read PMIC INT regs: %d\n", ret);
+			break;
+		}
+
+		for (i = 0; i < S2MPS2X_NUM_IRQ_PMIC_REGS; i++) {
+			u8 pending = irq_regs[i] & ~READ_ONCE(ctx->irq_masks[i]);
+
+			while (pending) {
+				unsigned int child_irq;
+
+				bit = __ffs(pending);
+				pending &= ~BIT(bit);
+				child_irq = irq_find_mapping(ctx->irq_domain,
+							     i * 8 + bit);
+				if (child_irq)
+					handle_nested_irq(child_irq);
+			}
+		}
+	}
+
+	s2mps2x_vgpio_clear_pending(ctx);
+	return IRQ_HANDLED;
+}
+
+static void s2mps2x_irq_domain_cleanup(void *data)
+{
+	struct irq_domain *domain = data;
+
+	irq_domain_remove(domain);
+}
+
+static int s2mps2x_init_irq(struct platform_device *pdev, struct s2mps2x_ctx *ctx)
+{
+	struct device *dev = &pdev->dev;
+	u8 dummy[S2MPS2X_NUM_IRQ_PMIC_REGS] = {};
+	unsigned int i;
+	int ret;
+
+	if (!device_property_read_bool(dev, "interrupt-controller"))
+		return 0;
+
+	ctx->vgpio_i3c = syscon_regmap_lookup_by_phandle(dev->of_node, "samsung,vgpio-i3c");
+	if (IS_ERR(ctx->vgpio_i3c))
+		return dev_err_probe(dev, PTR_ERR(ctx->vgpio_i3c),
+				     "missing vgpio-i3c syscon\n");
+
+	ctx->vgpio_pend = syscon_regmap_lookup_by_phandle(dev->of_node, "samsung,sysreg-vgpio2ap");
+	if (IS_ERR(ctx->vgpio_pend))
+		return dev_err_probe(dev, PTR_ERR(ctx->vgpio_pend),
+				     "missing sysreg-vgpio2ap syscon\n");
+
+	ctx->irq = platform_get_irq(pdev, 0);
+	if (ctx->irq < 0)
+		return ctx->irq;
+
+	mutex_init(&ctx->irq_lock);
+	for (i = 0; i < S2MPS2X_NUM_IRQ_PMIC_REGS; i++) {
+		ctx->irq_masks[i] = 0xff;
+		ctx->irq_masks_cur[i] = 0xff;
+		ret = s2mps2x_acpm_write(ctx, S2MPS2X_ACPM_TYPE_PMIC,
+					 S2MPS2X_PMIC_REG_INT1M + i, 0xff);
+		if (ret)
+			return ret;
+	}
+
+	ret = s2mps2x_acpm_write(ctx, S2MPS2X_ACPM_TYPE_COMMON,
+				 S2MPS2X_COMMON_REG_IRQM,
+				 (u8)(0xff & ~S2MPS2X_PMIC_PM_IRQM));
+	if (ret)
+		return ret;
+
+	ret = ctx->acpm->ops->pmic.bulk_read(ctx->acpm, ctx->var->acpm_chan,
+					     S2MPS2X_ACPM_TYPE_PMIC,
+					     S2MPS2X_PMIC_REG_INT1,
+					     ctx->var->speedy,
+					     S2MPS2X_NUM_IRQ_PMIC_REGS, dummy);
+	if (ret)
+		return ret;
+
+	s2mps2x_vgpio_clear_pending(ctx);
+
+	ctx->irq_domain = irq_domain_create_linear(dev_fwnode(dev),
+						   S2MPS2X_NUM_IRQ_PMIC_REGS * 8,
+						   &s2mps2x_irq_domain_ops, ctx);
+	if (!ctx->irq_domain)
+		return -ENOMEM;
+
+	ret = devm_add_action_or_reset(dev, s2mps2x_irq_domain_cleanup,
+				       ctx->irq_domain);
+	if (ret)
+		return ret;
+
+	return devm_request_threaded_irq(dev, ctx->irq, NULL, s2mps2x_irq_thread,
+					 IRQF_ONESHOT, "s2mps23-pmic", ctx);
+}
 
 static int s2mps2x_reg_read(void *context, unsigned int reg, unsigned int *val)
 {
@@ -270,9 +506,12 @@ static int s2mps2x_probe(struct platform_device *pdev)
 	struct regmap *regmap;
 	unsigned int i;
 
+	int ret;
+
 	ctx = devm_kzalloc(dev, sizeof(*ctx), GFP_KERNEL);
 	if (!ctx)
 		return -ENOMEM;
+	ctx->dev = dev;
 	ctx->var = var;
 	ctx->opmode = devm_kcalloc(dev, var->num_ldos, sizeof(*ctx->opmode),
 				   GFP_KERNEL);
@@ -328,6 +567,10 @@ static int s2mps2x_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, PTR_ERR(rdev),
 					     "failed to register %s\n", d->name);
 	}
+
+	ret = s2mps2x_init_irq(pdev, ctx);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to initialize PMIC IRQ\n");
 
 	return devm_of_platform_populate(dev);
 }

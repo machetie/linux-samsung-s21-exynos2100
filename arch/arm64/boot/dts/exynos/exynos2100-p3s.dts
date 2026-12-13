@@ -724,12 +724,18 @@
 
 /* Voltages are kept as programmed by OTP / bootloader */
 &main_pmic {
+	interrupt-parent = <&gic>;
+	interrupts = <GIC_SPI 2 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-controller;
+	#interrupt-cells = <2>;
+	samsung,vgpio-i3c = <&vgpio_i3c>;
+	samsung,sysreg-vgpio2ap = <&sysreg_vgpio2ap>;
+
 	s2mps23_keys: s2mps23-keys {
 		compatible = "samsung,s2mps23-acpm-keys";
-		interrupt-parent = <&gic>;
-		interrupts = <GIC_SPI 2 IRQ_TYPE_LEVEL_HIGH>;
-		samsung,vgpio-i3c = <&vgpio_i3c>;
-		samsung,sysreg-vgpio2ap = <&sysreg_vgpio2ap>;
+		interrupt-parent = <&main_pmic>;
+		interrupts = <0 IRQ_TYPE_NONE>, <1 IRQ_TYPE_NONE>;
+		interrupt-names = "pwronf", "pwronr";
 		wakeup-source;
 
 		button@1 {
@@ -741,6 +747,9 @@
 
 	s2mps23_rtc: s2mps23-rtc {
 		compatible = "samsung,s2mps23-acpm-rtc";
+		interrupt-parent = <&main_pmic>;
+		interrupts = <10 IRQ_TYPE_NONE>;
+		wakeup-source;
 	};
 
 	regulators {

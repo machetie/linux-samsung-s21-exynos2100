@@ -146,9 +146,10 @@ CONFIG_EXYNOS_MBOX=y
 CONFIG_EXYNOS_ACPM_PROTOCOL=y
 # Pin system suspend support explicitly (#148); previously active only via
 # arm64 Kconfig defaults (ARCH_SUSPEND_POSSIBLE -> SUSPEND=y -> PM_SLEEP=y).
-# CPU_IDLE / PM_DEBUG stay off until exynos2100.dtsi idle-states,
-# exynos2100-pmu CPU_INFORM hints, and S2MPS23 RTC alarm wakeup are wired.
+# PM_DEBUG=y is enabled for step 1 bring-up (/sys/power/pm_test);
+# CPU_IDLE / NO_HZ_IDLE / WATCHDOG stay off until step 2.
 CONFIG_SUSPEND=y
+CONFIG_PM_DEBUG=y
 CONFIG_PM_GENERIC_DOMAINS=y
 CONFIG_SWIOTLB=y
 CONFIG_EXT4_FS=y
