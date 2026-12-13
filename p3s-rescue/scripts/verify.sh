@@ -2415,6 +2415,31 @@ else
 	bad "vmlinux missing tsl2510 driver symbols"
 fi
 
+section "OOT module & PATH-level make guard (#137/#149)"
+for helper in p3s-oot-module-build.sh p3s-make-guard test-oot-module-build.sh test-make-guard.sh; do
+	if [ -x "${SCRIPT_DIR}/${helper}" ] && bash -n "${SCRIPT_DIR}/${helper}"; then
+		ok "${helper} executable and valid bash syntax"
+	else
+		bad "${helper} missing, not executable, or invalid syntax"
+	fi
+done
+if [ -L "${SCRIPT_DIR}/make-guard-bin/make" ] \
+   && [ "$(realpath -e "${SCRIPT_DIR}/make-guard-bin/make" 2>/dev/null || true)" = "$(realpath -e "${SCRIPT_DIR}/p3s-make-guard" 2>/dev/null || true)" ]; then
+	ok "make-guard-bin/make symlink resolves to p3s-make-guard"
+else
+	bad "make-guard-bin/make symlink missing or broken"
+fi
+if "${SCRIPT_DIR}/test-oot-module-build.sh" >/dev/null 2>&1; then
+	ok "test-oot-module-build.sh passed (M==O, source self-link, repo-tree, dry-run, staging)"
+else
+	bad "test-oot-module-build.sh failed"
+fi
+if "${SCRIPT_DIR}/test-make-guard.sh" >/dev/null 2>&1; then
+	ok "test-make-guard.sh passed (#149 repro, M==O, KBUILD_EXTMOD_OUTPUT, safe OOT & normal make)"
+else
+	bad "test-make-guard.sh failed"
+fi
+
 section "packaged boot.img (if present)"
 BOOTIMG="${OUTDIR}/boot.img"
 AVBTOOL="${P3S_AVBTOOL:-/home/gregor/.local/var/pmbootstrap/chroot_native/usr/bin/avbtool}"
