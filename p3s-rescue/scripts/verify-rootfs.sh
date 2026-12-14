@@ -153,16 +153,29 @@ else
     bad "e2fsck -n reported errors"
 fi
 
+UNPACKED_MODE=0
 MNT=$(mktemp -d /tmp/p3s-verify-rootfs.XXXXXX)
 cleanup() {
     if mountpoint -q "${MNT}"; then
         sudo -n umount -R "${MNT}" >/dev/null 2>&1 || true
     fi
-    rm -rf "${MNT}"
+    if [ "${UNPACKED_MODE}" = "1" ]; then
+        sudo -n rm -rf "${MNT}"
+    else
+        rm -rf "${MNT}"
+    fi
 }
 trap cleanup EXIT
 
-sudo -n mount -o loop,ro "${IMAGE}" "${MNT}"
+if ! sudo -n mount -o loop,ro "${IMAGE}" "${MNT}" >/dev/null 2>&1; then
+    rmdir "${MNT}"
+    MNT_BASE=$(dirname "${IMAGE}")
+    [ -w "${MNT_BASE}" ] || MNT_BASE="/var/tmp"
+    MNT=$(mktemp -d "${MNT_BASE}/.p3s-verify-rootfs.XXXXXX")
+    UNPACKED_MODE=1
+    sudo -n debugfs -R "rdump / ${MNT}" "${IMAGE}" >/dev/null 2>&1
+    sudo -n find "${MNT}" -type d -exec chmod a+rx {} +
+fi
 
 section "Debian trixie arm64, user rescue, sudo, key-only SSH"
 if grep -q "13" "${MNT}/etc/debian_version" 2>/dev/null || grep -q "trixie" "${MNT}/etc/os-release" 2>/dev/null; then

@@ -52,7 +52,12 @@ step() {
 }
 
 step "Checking host dependencies"
-for cmd in mmdebstrap qemu-aarch64 truncate mkfs.ext4 e2fsck e2label; do
+HOST_ARCH=$(uname -m)
+REQ_CMDS="mmdebstrap truncate mkfs.ext4 e2fsck e2label"
+if [ "${HOST_ARCH}" != "aarch64" ]; then
+    REQ_CMDS="${REQ_CMDS} qemu-aarch64"
+fi
+for cmd in ${REQ_CMDS}; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "ERROR: missing required command: $cmd" >&2
         exit 1
@@ -86,19 +91,39 @@ else
     mkfs.ext4 -F -L "p3s-root" -b 4096 -m 1 "${IMAGE}" >> "${LOG}" 2>&1
 fi
 
+STAGING_MODE=0
 MNT=$(mktemp -d /tmp/p3s-rootfs-mnt.XXXXXX)
 cleanup() {
     step "Cleaning up temporary mount"
     set +e
+    for sub in dev sys proc; do
+        if mountpoint -q "${MNT}/${sub}"; then
+            sudo -n umount -R "${MNT}/${sub}" >> "${LOG}" 2>&1 || true
+        fi
+    done
     if mountpoint -q "${MNT}"; then
         sudo -n umount -R "${MNT}" >> "${LOG}" 2>&1 || true
     fi
-    rm -rf "${MNT}"
+    if [ "${STAGING_MODE}" = "1" ]; then
+        sudo -n rm -rf "${MNT}" >> "${LOG}" 2>&1 || rm -rf "${MNT}"
+    else
+        rm -rf "${MNT}"
+    fi
 }
 trap cleanup EXIT
 
 step "Mounting image on ${MNT}"
-sudo -n mount -o loop "${IMAGE}" "${MNT}"
+if ! sudo -n mount -o loop "${IMAGE}" "${MNT}" >> "${LOG}" 2>&1; then
+    if [ "${REUSE_BOOTSTRAP:-0}" = "1" ]; then
+        echo "ERROR: loop mount failed and REUSE_BOOTSTRAP=1 requires loop device support" >&2
+        exit 1
+    fi
+    rmdir "${MNT}"
+    rm -f "${IMAGE}"
+    STAGING_MODE=1
+    MNT=$(mktemp -d "${OUTDIR}/.p3s-rootfs-stage.XXXXXX")
+    step "Loop mount unavailable; staging rootfs in ${MNT} for mkfs.ext4 -d"
+fi
 
 if [ "${REUSE_BOOTSTRAP:-0}" = "1" ] && [ -f "${MNT}/etc/debian_version" ]; then
     step "Debian base already present (suite $(cat "${MNT}/etc/debian_version" 2>/dev/null || true)), skipping mmdebstrap"
@@ -893,9 +918,20 @@ if [ -f "${MNT}/etc/systemd/system/dropbear-emergency.service" ]; then
     sudo -n ln -sf /etc/systemd/system/dropbear-emergency.service "${MNT}/etc/systemd/system/sysinit.target.wants/dropbear-emergency.service"
 fi
 
-step "Syncing and unmounting image"
-sync
-sudo -n umount -R "${MNT}"
+if [ "${STAGING_MODE}" = "1" ]; then
+    step "Packing staged rootfs into ${IMAGE} (mkfs.ext4 -d)"
+    sync
+    rm -f "${IMAGE}"
+    truncate -s "${IMAGE_SIZE_G}G" "${IMAGE}"
+    sudo -n mkfs.ext4 -F -L "p3s-root" -b 4096 -m 1 -d "${MNT}" "${IMAGE}" >> "${LOG}" 2>&1
+    sudo -n chown "$(id -u):$(id -g)" "${IMAGE}"
+    sudo -n rm -rf "${MNT}"
+    mkdir -p "${MNT}"
+else
+    step "Syncing and unmounting image"
+    sync
+    sudo -n umount -R "${MNT}"
+fi
 
 step "Checking filesystem"
 e2fsck -f -y "${IMAGE}" >> "${LOG}" 2>&1 || true
