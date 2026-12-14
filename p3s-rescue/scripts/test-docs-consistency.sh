@@ -110,6 +110,7 @@ HEAD_PIN_PATTERNS = {
 }
 
 OLDER_NOTE_RE = re.compile(r'older\s+than\s+`?main`?', re.IGNORECASE)
+DOCS_ONLY_CLAIM_RE = re.compile(r'docs\s*/\s*host-?test\s+only\s+since', re.IGNORECASE)
 
 ancestor_checked = 0
 for rel in DOC_FILES:
@@ -139,10 +140,26 @@ for rel in DOC_FILES:
                 if pinned == main_head:
                     ok(f"{rel}:{lineno}: pinned main SHA {pinned} matches {main_ref} ({main_head})")
                 elif OLDER_NOTE_RE.search(line):
-                    if git_rc("diff", "--quiet", f"{pinned}..{main_ref}", "--", "drivers/", "arch/") == 0:
-                        ok(f"{rel}:{lineno}: pinned main SHA {pinned} has explicit 'older than main' note vs {main_head} (drivers/arch unchanged)")
-                    else:
+                    if git_rc("diff", "--quiet", f"{pinned}..{main_ref}", "--", "drivers/", "arch/") != 0:
                         bad(f"{rel}:{lineno}: pinned main SHA {pinned} has 'older than main' note but drivers/ or arch/ changed before {main_head}")
+                    elif DOCS_ONLY_CLAIM_RE.search(line):
+                        changed_scripts = [
+                            p for p in git_out("diff", "--name-only", f"{pinned}..{main_ref}", "--", "p3s-rescue/scripts/").splitlines()
+                            if p.strip()
+                        ]
+                        non_test_scripts = [
+                            p for p in changed_scripts
+                            if p.endswith(".sh") and not os.path.basename(p).startswith("test-")
+                        ]
+                        if non_test_scripts:
+                            bad(
+                                f"{rel}:{lineno}: pinned main SHA {pinned} claims 'docs/host-test only since' "
+                                f"but runtime/recipe script(s) changed before {main_head}: {', '.join(non_test_scripts)}"
+                            )
+                        else:
+                            ok(f"{rel}:{lineno}: pinned main SHA {pinned} has explicit 'older than main' + valid 'docs/host-test only since' note vs {main_head} (drivers/arch/non-test scripts unchanged)")
+                    else:
+                        ok(f"{rel}:{lineno}: pinned main SHA {pinned} has explicit 'older than main' note vs {main_head} (drivers/arch unchanged)")
                 else:
                     bad(f"{rel}:{lineno}: pinned main SHA {pinned} differs from {main_ref} ({main_head}) without an explicit 'older than main' note")
 
