@@ -190,6 +190,15 @@ if [ "$(cat "${MNT}/etc/hostname" 2>/dev/null)" = "mb011" ] \
 else
     bad "hostname, hosts, or fstab mismatch"
 fi
+if [ -r "${MNT}/etc/locale.conf" ] \
+   && [ "$(sudo -n stat -c %a "${MNT}/etc/locale.conf" 2>/dev/null)" = "644" ] \
+   && grep -q '^LANG=C\.UTF-8$' "${MNT}/etc/locale.conf" \
+   && [ -r "${MNT}/etc/default/locale" ] \
+   && grep -q '^LANG=C\.UTF-8$' "${MNT}/etc/default/locale"; then
+    ok "/etc/locale.conf (0644, LANG=C.UTF-8) and resolved /etc/default/locale configured (#165)"
+else
+    bad "/etc/locale.conf missing/wrong mode or /etc/default/locale dangling (#165)"
+fi
 if [ -x "${MNT}/usr/bin/nmcli" ] \
    && [ -f "${MNT}/etc/NetworkManager/system-connections/.p3s-wlan-placeholder" ] \
    && ! find "${MNT}/etc/NetworkManager/system-connections" -maxdepth 1 -name '*.nmconnection' -print -quit | grep -q .; then

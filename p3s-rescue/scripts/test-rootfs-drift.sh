@@ -186,7 +186,7 @@ def run_drift_check(entries, target, label_prefix=""):
     skip_n = 0
 
     if ssh_mode:
-        all_paths = list({e["path"] for e in entries} | {"/etc/hostname"})
+        all_paths = list({e["path"] for e in entries} | {"/etc/hostname", "/etc/default/locale"})
         probe_data, err = probe_ssh_batch(target, all_paths, ["/usr/libexec/deck"])
         if probe_data is None:
             print(f"DRIFT: unable to inspect SSH target {target}: {err}", file=sys.stderr)
@@ -265,6 +265,15 @@ def run_drift_check(entries, target, label_prefix=""):
             print(f"{label_prefix}OK: {rel_path}{mode_note}")
             ok_n += 1
 
+    # Ensure /etc/default/locale resolves to a real readable file (no dangling symlink, #165)
+    loc_ok, loc_data, _ = get_file("/etc/default/locale")
+    if loc_ok and re.search(r'^LANG=\S+', loc_data or "", re.MULTILINE):
+        print(f"{label_prefix}OK: /etc/default/locale (resolved, non-dangling)")
+        ok_n += 1
+    else:
+        print(f"{label_prefix}DRIFT: /etc/default/locale (dangling symlink or missing LANG= target)")
+        drift_n += 1
+
     print(f"{label_prefix}Summary: {ok_n} ok, {drift_n} drifted, {skip_n} skipped")
     return ok_n, drift_n, skip_n
 
@@ -294,28 +303,33 @@ def run_self_test(entries):
                 fh.write(data)
             os.chmod(dst, int(ent["expected_mode"] or "0644", 8))
 
+        os.makedirs(os.path.join(good, "etc", "default"), exist_ok=True)
+        os.symlink("../locale.conf", os.path.join(good, "etc", "default", "locale"))
+
         print("=== Self-test 1: unmodified staged rootfs ===")
         ok1, drift1, _ = run_drift_check(entries, good, label_prefix="[self-ok] ")
         if drift1 != 0 or ok1 == 0:
             print("FAIL: unmodified staged rootfs failed self-test", file=sys.stderr)
             return False
 
-        # Negative control: modify glib override, dconf 00-no-lock, and unit mode 0600
+        # Negative control: modify glib override, dconf 00-no-lock, unit mode 0600, and dangle /etc/default/locale
         bad = os.path.join(tmp, "bad")
-        shutil.copytree(good, bad)
+        shutil.copytree(good, bad, symlinks=True)
         glib_p = os.path.join(bad, "usr/share/glib-2.0/schemas/99_p3s_no_lockscreen.gschema.override")
         dconf_p = os.path.join(bad, "etc/dconf/db/local.d/00-no-lock")
         unit_p = os.path.join(bad, "etc/systemd/system/p3s-gpu-init.service")
+        locale_p = os.path.join(bad, "etc/locale.conf")
         with open(glib_p, "w", encoding="utf-8") as fh:
             fh.write("idle-delay=0\n")
         with open(dconf_p, "w", encoding="utf-8") as fh:
             fh.write("idle-delay=uint32 0\n")
         os.chmod(unit_p, 0o600)
+        os.remove(locale_p)
 
         print("=== Self-test 2: deliberately modified copy (negative control) ===")
         _, drift2, _ = run_drift_check(entries, bad, label_prefix="[self-neg] ")
-        if drift2 < 3:
-            print(f"FAIL: expected >=3 drifts on modified copy, got {drift2}", file=sys.stderr)
+        if drift2 < 5:
+            print(f"FAIL: expected >=5 drifts on modified copy (incl. dangling locale), got {drift2}", file=sys.stderr)
             return False
         print(f"PASS: self-test positive passed ({ok1} ok) and negative control caught {drift2} drifts")
         return True

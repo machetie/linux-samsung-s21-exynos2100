@@ -167,6 +167,17 @@ sudo -n tee "${MNT}/etc/hosts" > /dev/null <<EOF
 ::1         localhost ip6-localhost ip6-loopback
 EOF
 
+# 1b. Static system locale (/etc/default/locale -> ../locale.conf in Debian trixie, #165)
+sudo -n mkdir -p "${MNT}/etc/default"
+sudo -n tee "${MNT}/etc/locale.conf" > /dev/null <<'EOF'
+LANG=C.UTF-8
+EOF
+sudo -n chmod 0644 "${MNT}/etc/locale.conf"
+sudo -n chown 0:0 "${MNT}/etc/locale.conf"
+if [ ! -e "${MNT}/etc/default/locale" ] && [ ! -L "${MNT}/etc/default/locale" ]; then
+    sudo -n ln -sf ../locale.conf "${MNT}/etc/default/locale"
+fi
+
 # 2. fstab (passno 0 disables systemd-fsck-root on already-mounted rootfs)
 sudo -n tee "${MNT}/etc/fstab" > /dev/null <<'EOF'
 LABEL=p3s-root  /  ext4  errors=remount-ro,noatime  0  0
