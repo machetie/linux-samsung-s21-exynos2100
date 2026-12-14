@@ -13,7 +13,7 @@
 
 ✅ works · 🟡 partial or opt-in · ⚪ not measured · 🔴 not working
 
-Measured on one unit with Debian trixie and the deck, keel and rudder session. Kernel `7.3.0-p3s-rescue`, deployed build v98, sources on `main` at `3f3b70dc6` (2026-12-13). Results do not transfer to other units or models.
+Measured on one unit with Debian trixie and the deck, keel and rudder session. Kernel `7.3.0-p3s-rescue`, deployed build v98 (`3f3b70dc6`), docs re-measured on `main` at `7d21293c6` (2026-12-14). Results do not transfer to other units or models.
 
 ## 🧱 Core
 
@@ -21,22 +21,25 @@ Measured on one unit with Debian trixie and the deck, keel and rudder session. K
 |---|---|---|---|
 | ✅ | Boot, storage | Boots Debian from `userdata`; 3 warm boots, UFS read/write stress passed | Cold boot |
 | ✅ | USB, SSH | NCM and RNDIS gadget, key-only SSH | Role switch, charging behaviour |
-| ✅ | Battery, charger | Fuel gauge 99 %, 4.38 V; charger online | Unplugged behaviour |
+| ✅ | Battery, charger | Fuel gauge 100 % (Full), 4.38 V, 29.6 °C; charger online | Unplugged behaviour |
 | ✅ | Power key | Wake from blank measured | |
+| ⚪ | Volume keys | `gpio-keys` (`event2`, keys 114–115, IRQ 96–97) registered, 0 IRQs; physical press not measured | |
 | 🟡 | RTC | `rtc0`, warm reboot drift 0 s and 1 s | Cold start |
-| 🟡 | Thermal | 4 SoC zones readable, 43–49 °C | Cooling trips |
+| 🟡 | Thermal | 4 SoC zones readable, 43–50 °C | Cooling trips |
 | 🔴 | Suspend | Not supported, deferred by owner | |
 
 ## 🖥️ Display and input
 
 | | Area | State | Open |
 |---|---|---|---|
-| ✅ | Display | 1440×3200, software-rendered session on the panel | |
+| ✅ | Display | 1440×3200 @ 60 Hz (`simpledrm`), 71×158 mm; `keel` composites on Panfrost GLES2 (`renderD128`) | Native DPU DRM |
 | ✅ | Backlight | 8..2047 over DSI, blank/wake, no yellow tint over 20 cycles | HBM |
 | ✅ | Touch | `s6sy761`, acceptance 6/6, owner confirmed | |
 | 🟡 | GPU | Mali-G78, Panfrost renders the session after an opt-in service; 30 min GL soak, 0 faults | Default on |
 | ✅ | Light sensor | Rear TSL2510, 0.3 to 1974 lux | Calibration reference |
 | 🔴 | IMU, compass, barometer, proximity | Behind the BCM4773 sensor hub, needs proprietary stack | |
+| ⚪ | Vibration motor (haptic) | Not measured; no DT haptic node, `INPUT_FF_MEMLESS`, or haptic driver enabled | |
+| ⚪ | Fingerprint reader | Not measured; no DT node or SPI bus (`CONFIG_SPI` unset) | |
 
 ## 📡 Connectivity
 
@@ -44,7 +47,8 @@ Measured on one unit with Debian trixie and the deck, keel and rudder session. K
 |---|---|---|---|
 | ✅ | Wi-Fi | BCM4389, WPA2, DHCP, SSH, reconnect across warm boots | Firmware not shipped |
 | ✅ | Bluetooth | `hci0` up in 2.6 s, BT 5.2, finds 46 devices | Pairing, audio |
-| ⚪ | Modem, GPS, NFC | Not measured | |
+| ⚪ | Modem | Not measured; `WWAN` unset, `mmcli -L` finds no modems, DT has only `cp_rmem` carveouts | |
+| ⚪ | GPS, NFC | Not measured (`NFC` unset, no GNSS node) | |
 
 ## 🔊 Media
 
@@ -52,7 +56,8 @@ Measured on one unit with Debian trixie and the deck, keel and rudder session. K
 |---|---|---|---|
 | 🔴 | Speakers, microphone | No sound card; audio DSP clock path blocked in bootloader firmware | |
 | 🟡 | Bluetooth and USB audio | Stacks present | No sink or DAC tested |
-| ⚪ | Cameras | Not measured | |
+| ⚪ | Front camera | Not measured; `MEDIA_SUPPORT` unset, no `/dev/video*`, DT has only `camera_rmem` carveouts | |
+| ⚪ | Rear cameras | Not measured; `MEDIA_SUPPORT` unset, no `/dev/video*`, DT has no CSI/ISP or sensor nodes | |
 
 ## 🔗 Evidence
 
