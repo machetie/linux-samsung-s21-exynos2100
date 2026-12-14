@@ -1763,6 +1763,15 @@ else
 	bad "build-rootfs.sh P3S_FORCE_PIXMAN gate negative control failed"
 fi
 rm -f "${_neg_pix_rootfs}"
+if [ -x "${SCRIPT_DIR}/test-phosh-check.sh" ] && sh -n "${SCRIPT_DIR}/test-phosh-check.sh"; then
+	if "${SCRIPT_DIR}/test-phosh-check.sh" >/dev/null 2>&1; then
+		ok "test-phosh-check.sh passed (/proc/*/exe keel/deck/rudder probe + static-unit supplementary + negative controls, #160)"
+	else
+		bad "test-phosh-check.sh failed (#160)"
+	fi
+else
+	bad "test-phosh-check.sh missing, not executable, or invalid POSIX shell syntax"
+fi
 _ph_sim=$(mktemp -d)
 mkdir -p "${_ph_sim}/dri" "${_ph_sim}/bin" "${_ph_sim}/run"
 : > "${_ph_sim}/dri/card0"

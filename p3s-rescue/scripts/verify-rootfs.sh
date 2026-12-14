@@ -248,6 +248,25 @@ else
         if [ -x "${MNT}/${bin}" ]; then ok "exists: /${bin}"; else bad "missing: /${bin}"; fi
     done
 fi
+CHECK_EXPECTED=$(mktemp)
+awk '
+    !cap && /usr\/local\/bin\/p3s-phosh-check/ && /<<.?EOF.?/ { cap=1; next }
+    cap && /^EOF$/ { exit }
+    cap { print }
+' "${RESCUE_DIR}/scripts/build-rootfs.sh" > "${CHECK_EXPECTED}"
+if [ -s "${CHECK_EXPECTED}" ] \
+   && sh -n "${CHECK_EXPECTED}" >/dev/null 2>&1 \
+   && grep -q 'shell=running' "${CHECK_EXPECTED}" \
+   && grep -q 'shell=down' "${CHECK_EXPECTED}" \
+   && grep -q '/usr/bin/keel' "${CHECK_EXPECTED}" \
+   && grep -q '/usr/libexec/deck' "${CHECK_EXPECTED}" \
+   && grep -q '/usr/bin/rudder' "${CHECK_EXPECTED}" \
+   && sudo -n cmp -s "${CHECK_EXPECTED}" "${MNT}/usr/local/bin/p3s-phosh-check"; then
+    ok "p3s-phosh-check in rootfs matches build-rootfs.sh heredoc and probes /proc/*/exe (#160)"
+else
+    bad "p3s-phosh-check in rootfs missing, outdated vs build-rootfs.sh, or lacks /proc/*/exe probe (#160)"
+fi
+rm -f "${CHECK_EXPECTED}"
 for app_spec in \
     "usr/bin/kgx|usr/share/applications/org.gnome.Console.desktop" \
     "usr/bin/nautilus|usr/share/applications/org.gnome.Nautilus.desktop" \
