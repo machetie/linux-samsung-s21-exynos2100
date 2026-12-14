@@ -1772,6 +1772,15 @@ if [ -x "${SCRIPT_DIR}/test-phosh-check.sh" ] && sh -n "${SCRIPT_DIR}/test-phosh
 else
 	bad "test-phosh-check.sh missing, not executable, or invalid POSIX shell syntax"
 fi
+if [ -x "${SCRIPT_DIR}/test-dropbear-emergency.sh" ] && sh -n "${SCRIPT_DIR}/test-dropbear-emergency.sh"; then
+	if "${SCRIPT_DIR}/test-dropbear-emergency.sh" >/dev/null 2>&1; then
+		ok "test-dropbear-emergency.sh passed (/etc/dropbear 0700, ExecStartPre, dropbearkey -y, staged negative controls, #162)"
+	else
+		bad "test-dropbear-emergency.sh failed (#162)"
+	fi
+else
+	bad "test-dropbear-emergency.sh missing, not executable, or invalid POSIX shell syntax"
+fi
 _ph_sim=$(mktemp -d)
 mkdir -p "${_ph_sim}/dri" "${_ph_sim}/bin" "${_ph_sim}/run"
 : > "${_ph_sim}/dri/card0"

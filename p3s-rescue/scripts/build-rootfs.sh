@@ -947,14 +947,64 @@ ForwardToConsole=yes
 TTYPath=/dev/console
 EOF
 
-# Install static dropbear fallback binary and emergency service on port 2222
+# Ensure /etc/dropbear exists with mode 0700 in every rootfs image (#162)
+sudo -n mkdir -p "${MNT}/etc/dropbear"
+sudo -n chmod 0700 "${MNT}/etc/dropbear"
+sudo -n chown 0:0 "${MNT}/etc/dropbear"
+
+# Install static dropbear fallback binary, emergency service on port 2222, and pre-generated host keys
 DROPBEAR_SRC="${P3S_DROPBEAR_STATIC:-}"
 if [ -z "${DROPBEAR_SRC}" ] || [ ! -f "${DROPBEAR_SRC}" ]; then
-    DROPBEAR_SRC=$(find /tmp/p3s-* -name dropbear -type f -perm /111 2>/dev/null | head -n 1 || true)
+    for search_dir in "${OUTDIR}" "/var/tmp/p3s/build-out" "$(p3s_mb011_path "build")" /tmp/p3s-*; do
+        [ -d "${search_dir}" ] || continue
+        if [ -x "${search_dir}/work/root/usr/sbin/dropbear" ]; then
+            DROPBEAR_SRC="${search_dir}/work/root/usr/sbin/dropbear"
+            break
+        fi
+        DROPBEAR_SRC=$(find "${search_dir}" -maxdepth 4 -name dropbear -type f -perm /111 2>/dev/null | head -n 1 || true)
+        [ -n "${DROPBEAR_SRC}" ] && [ -f "${DROPBEAR_SRC}" ] && break
+    done
 fi
+DROPBEARKEY_BIN="${P3S_DROPBEARKEY:-}"
+if [ -z "${DROPBEARKEY_BIN}" ] || [ ! -x "${DROPBEARKEY_BIN}" ]; then
+    if [ -n "${DROPBEAR_SRC}" ] && [ -f "${DROPBEAR_SRC}" ]; then
+        for cand in \
+            "$(dirname "${DROPBEAR_SRC}")/../bin/dropbearkey" \
+            "$(dirname "${DROPBEAR_SRC}")/dropbearkey"; do
+            if [ -x "${cand}" ]; then
+                DROPBEARKEY_BIN="${cand}"
+                break
+            fi
+        done
+    fi
+fi
+if [ -z "${DROPBEARKEY_BIN}" ] || [ ! -x "${DROPBEARKEY_BIN}" ]; then
+    for search_dir in "${OUTDIR}" "/var/tmp/p3s/build-out" "$(p3s_mb011_path "build")" /tmp/p3s-*; do
+        [ -d "${search_dir}" ] || continue
+        if [ -x "${search_dir}/work/root/usr/bin/dropbearkey" ]; then
+            DROPBEARKEY_BIN="${search_dir}/work/root/usr/bin/dropbearkey"
+            break
+        fi
+        DROPBEARKEY_BIN=$(find "${search_dir}" -maxdepth 4 -name dropbearkey -type f -perm /111 2>/dev/null | head -n 1 || true)
+        [ -n "${DROPBEARKEY_BIN}" ] && [ -x "${DROPBEARKEY_BIN}" ] && break
+    done
+fi
+if [ -z "${DROPBEARKEY_BIN}" ] || [ ! -x "${DROPBEARKEY_BIN}" ]; then
+    DROPBEARKEY_BIN=$(command -v dropbearkey 2>/dev/null || true)
+fi
+
+run_dropbearkey() {
+    if [ "${HOST_ARCH}" != "aarch64" ] && file -b "${DROPBEARKEY_BIN}" 2>/dev/null | grep -qi 'aarch64'; then
+        sudo -n qemu-aarch64 "${DROPBEARKEY_BIN}" "$@"
+    else
+        sudo -n "${DROPBEARKEY_BIN}" "$@"
+    fi
+}
+
 if [ -n "${DROPBEAR_SRC}" ] && [ -f "${DROPBEAR_SRC}" ]; then
     sudo -n cp "${DROPBEAR_SRC}" "${MNT}/usr/sbin/dropbear-static"
     sudo -n chmod 0755 "${MNT}/usr/sbin/dropbear-static"
+    sudo -n chown 0:0 "${MNT}/usr/sbin/dropbear-static"
     sudo -n tee "${MNT}/etc/systemd/system/dropbear-emergency.service" > /dev/null <<'EOF'
 [Unit]
 Description=Emergency Dropbear SSH Server
@@ -963,12 +1013,25 @@ Before=ssh.service
 
 [Service]
 Type=forking
+ExecStartPre=/bin/mkdir -p -m 0700 /etc/dropbear
 ExecStart=/usr/sbin/dropbear-static -R -E -b /etc/issue -p 2222
 Restart=always
 
 [Install]
 WantedBy=multi-user.target sysinit.target
 EOF
+    if [ -z "${DROPBEARKEY_BIN}" ] || [ ! -x "${DROPBEARKEY_BIN}" ]; then
+        echo "ERROR: dropbearkey not found to pre-generate host keys in /etc/dropbear (#162)" >&2
+        exit 1
+    fi
+    step "Pre-generating Dropbear host keys in /etc/dropbear (#162)"
+    for ktype in ed25519 ecdsa rsa; do
+        kpath="${MNT}/etc/dropbear/dropbear_${ktype}_host_key"
+        sudo -n rm -f "${kpath}"
+        run_dropbearkey -t "${ktype}" -f "${kpath}" >> "${LOG}" 2>&1
+        sudo -n chmod 0600 "${kpath}"
+        sudo -n chown 0:0 "${kpath}"
+    done
 fi
 
 # Enable services in chroot

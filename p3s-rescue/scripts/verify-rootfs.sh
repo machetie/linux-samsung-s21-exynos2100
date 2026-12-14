@@ -224,6 +224,58 @@ if grep -q "^PasswordAuthentication no$" "${MNT}/etc/ssh/sshd_config.d/p3s-rescu
 else
     bad "sshd key-only config or host keys missing"
 fi
+if { [ "${UNPACKED_MODE}" = "1" ] \
+       && sudo -n debugfs -R "stat /etc/dropbear" "${IMAGE}" 2>/dev/null | grep -qE 'Type: directory[[:space:]]+Mode:[[:space:]]+0700\b'; } \
+   || { [ "${UNPACKED_MODE}" != "1" ] \
+       && sudo -n test -d "${MNT}/etc/dropbear" \
+       && [ "$(sudo -n stat -c %a "${MNT}/etc/dropbear" 2>/dev/null)" = "700" ]; }; then
+    ok "/etc/dropbear exists with mode 0700 (#162)"
+else
+    bad "/etc/dropbear missing or wrong mode (expected 0700) (#162)"
+fi
+DROPBEAR_OK=1
+if ! sudo -n test -x "${MNT}/usr/sbin/dropbear-static" \
+   || ! grep -q '^ExecStartPre=/bin/mkdir -p -m 0700 /etc/dropbear$' "${MNT}/etc/systemd/system/dropbear-emergency.service" 2>/dev/null \
+   || ! sudo -n test -L "${MNT}/etc/systemd/system/multi-user.target.wants/dropbear-emergency.service" \
+   || ! sudo -n test -L "${MNT}/etc/systemd/system/sysinit.target.wants/dropbear-emergency.service"; then
+    DROPBEAR_OK=0
+fi
+VERIFY_DROPBEARKEY="${P3S_DROPBEARKEY:-}"
+if [ -z "${VERIFY_DROPBEARKEY}" ] || [ ! -x "${VERIFY_DROPBEARKEY}" ]; then
+    for search_dir in "$(dirname "${IMAGE}")" "/var/tmp/p3s/build-out" "$(p3s_mb011_path "build")" /tmp/p3s-*; do
+        [ -d "${search_dir}" ] || continue
+        if [ -x "${search_dir}/work/root/usr/bin/dropbearkey" ]; then
+            VERIFY_DROPBEARKEY="${search_dir}/work/root/usr/bin/dropbearkey"
+            break
+        fi
+        VERIFY_DROPBEARKEY=$(find "${search_dir}" -maxdepth 4 -name dropbearkey -type f -perm /111 2>/dev/null | head -n 1 || true)
+        [ -n "${VERIFY_DROPBEARKEY}" ] && [ -x "${VERIFY_DROPBEARKEY}" ] && break
+    done
+fi
+if [ -z "${VERIFY_DROPBEARKEY}" ] || [ ! -x "${VERIFY_DROPBEARKEY}" ]; then
+    VERIFY_DROPBEARKEY=$(command -v dropbearkey 2>/dev/null || true)
+fi
+dropbear_key_valid() {
+    local kf="$1"
+    sudo -n test -s "${kf}" || return 1
+    [ "$(sudo -n stat -c %a "${kf}" 2>/dev/null)" = "600" ] || return 1
+    [ -n "${VERIFY_DROPBEARKEY}" ] && [ -x "${VERIFY_DROPBEARKEY}" ] || return 1
+    if [ "$(uname -m)" != "aarch64" ] && file -b "${VERIFY_DROPBEARKEY}" 2>/dev/null | grep -qi 'aarch64'; then
+        sudo -n qemu-aarch64 "${VERIFY_DROPBEARKEY}" -y -f "${kf}" >/dev/null 2>&1
+    else
+        sudo -n "${VERIFY_DROPBEARKEY}" -y -f "${kf}" >/dev/null 2>&1
+    fi
+}
+for ktype in ed25519 ecdsa rsa; do
+    if ! dropbear_key_valid "${MNT}/etc/dropbear/dropbear_${ktype}_host_key"; then
+        DROPBEAR_OK=0
+    fi
+done
+if [ "${DROPBEAR_OK}" -eq 1 ]; then
+    ok "dropbear-emergency.service (ExecStartPre) and pre-generated host keys (ed25519/ecdsa/rsa, 0600, dropbearkey -y valid) configured (#162)"
+else
+    bad "dropbear-emergency.service, ExecStartPre, or pre-generated Dropbear host keys invalid/missing (#162)"
+fi
 
 section "Omnipha / Phosh, Pixman on simpledrm, greetd autologin, minimal GTK4 apps, USB gadget (#51, #70)"
 if [ -x "${MNT}/usr/bin/deck-session" ]; then
