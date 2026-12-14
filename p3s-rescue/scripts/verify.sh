@@ -2459,6 +2459,20 @@ else
 	bad "test-make-guard.sh failed"
 fi
 
+section "p3s documentation consistency"
+if [ -x "${SCRIPT_DIR}/test-docs-consistency.sh" ] && sh -n "${SCRIPT_DIR}/test-docs-consistency.sh"; then
+	ok "test-docs-consistency.sh executable and valid POSIX shell syntax"
+else
+	bad "test-docs-consistency.sh missing, not executable, or invalid syntax"
+fi
+if [ -r "${P3S_RESULT_FILE:-/var/tmp/p3s/RESULT.txt}" ]; then
+	if "${SCRIPT_DIR}/test-docs-consistency.sh" >/dev/null 2>&1; then
+		ok "test-docs-consistency.sh passed (pinned main SHAs, RESULT.txt counts, acceptance issue refs)"
+	else
+		bad "test-docs-consistency.sh failed"
+	fi
+fi
+
 section "packaged boot.img (if present)"
 BOOTIMG="${OUTDIR}/boot.img"
 AVBTOOL="${P3S_AVBTOOL:-/home/gregor/.local/var/pmbootstrap/chroot_native/usr/bin/avbtool}"
