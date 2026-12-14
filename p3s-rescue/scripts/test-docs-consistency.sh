@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0
 #
 # Host-side regression test catching stale pinned SHAs, stale verify/verify-rootfs
-# counters (vs /var/tmp/p3s/RESULT.txt), and invalid issue references in p3s docs.
+# counters, stale deck/keel/rudder package versions (vs /var/tmp/p3s/RESULT.txt),
+# and invalid issue references in p3s docs.
 #
 # Usage:
 #   p3s-rescue/scripts/test-docs-consistency.sh [--repo DIR] [--result FILE] [--main-ref REF]
@@ -337,6 +338,124 @@ else:
         bad("docs/p3s-acceptance-matrix.md references issue(s) absent from local git history: " + ", ".join(f"#{n}" for n in missing_issues))
     else:
         ok(f"all {len(row_issues)} issue/PR numbers in acceptance matrix rows exist in local git history")
+
+# ---------------------------------------------------------------------------
+# 4. Check documented deck/keel/rudder package versions vs newest package=
+#    entry in RESULT.txt ([DEPLOY]/[PACKAGE]-style lines). Leave older dated
+#    historical rows skipped so history stays valid.
+# ---------------------------------------------------------------------------
+PKG_BASE = {
+    "deck": "deck",
+    "deck-common": "deck",
+    "deck-mobile-tweaks": "deck",
+    "deck-plugins": "deck",
+    "keel": "keel",
+    "rudder": "rudder",
+    "rudder-common": "rudder",
+}
+
+newest_pkg = {}
+all_pkg_vers = {"deck": set(), "keel": set(), "rudder": set()}
+for rline in result_lines:
+    tag_m = re.match(r'^\[([A-Z0-9_]+)\]', rline)
+    tag = tag_m.group(1) if tag_m else ""
+    pm = re.search(r'\bpackage=(?:"([^"]+)"|([^\s"]+))', rline)
+    if not pm:
+        continue
+    pval = pm.group(1) if pm.group(1) is not None else pm.group(2)
+    if "=" in pval:
+        for item in pval.split(","):
+            item = item.strip()
+            if "=" not in item:
+                continue
+            k, v = item.split("=", 1)
+            base = PKG_BASE.get(k.strip())
+            v = v.strip()
+            if base and v:
+                newest_pkg[base] = v
+                all_pkg_vers[base].add(v)
+    elif tag:
+        for prefix, base in (("DECK", "deck"), ("KEEL", "keel"), ("RUDDER", "rudder")):
+            if tag.startswith(prefix):
+                newest_pkg[base] = pval
+                all_pkg_vers[base].add(pval)
+                break
+
+PKG_BLOCK_RE = re.compile(r'\bpackage="([^"]+)"')
+PKG_INLINE_RE = re.compile(
+    r'(?<![0-9A-Za-z._-])'
+    r'(deck(?:-common|-mobile-tweaks|-plugins)?|keel|rudder(?:-common)?)'
+    r'[\s`"=()]+'
+    r'([0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.+~-]+)'
+)
+
+if not newest_pkg:
+    bad(f"no package= entries found in {result_file}")
+else:
+    pkg_checked = 0
+    for rel in DOC_FILES:
+        abspath = os.path.join(repo_dir, rel)
+        with open(abspath, "r", encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+
+        in_sources_by_date = False
+        for lineno, line in enumerate(lines, 1):
+            if line.startswith("## "):
+                in_sources_by_date = "Sources by date" in line
+
+            # Older dated historical table rows pinned to an older commit stay valid
+            is_dated_historical = False
+            if in_sources_by_date and line.startswith("|"):
+                cols = line.split("|")
+                row_shas = re.findall(r'`([0-9a-f]{9})`', cols[2] if len(cols) > 2 else "")
+                if row_shas and row_shas[-1] != main_head:
+                    is_dated_historical = True
+
+            cur_deploy_m = re.search(r'current\s+deployed\s+as\s+of', line, re.IGNORECASE)
+            cur_deploy_pos = cur_deploy_m.start() if cur_deploy_m else None
+
+            matches = []
+            covered_spans = []
+            for bm in PKG_BLOCK_RE.finditer(line):
+                block_start = bm.start()
+                for item in bm.group(1).split(","):
+                    item = item.strip()
+                    if "=" not in item:
+                        continue
+                    k, v = item.split("=", 1)
+                    k = k.strip()
+                    v = v.strip()
+                    if k in PKG_BASE:
+                        matches.append((block_start, k, v))
+                        covered_spans.append((bm.start(), bm.end()))
+
+            for im in PKG_INLINE_RE.finditer(line):
+                if any(s <= im.start() < e for s, e in covered_spans):
+                    continue
+                matches.append((im.start(), im.group(1), im.group(2)))
+
+            for pos, pkg_name, ver in matches:
+                base = PKG_BASE[pkg_name]
+                if is_dated_historical:
+                    skip(f"{rel}:{lineno}: older dated historical row pkg {pkg_name}={ver} skipped")
+                    continue
+                if cur_deploy_pos is not None and pos < cur_deploy_pos:
+                    skip(f"{rel}:{lineno}: historical baseline pkg {pkg_name}={ver} skipped")
+                    continue
+
+                pkg_checked += 1
+                if base not in newest_pkg:
+                    bad(f"{rel}:{lineno}: {pkg_name}={ver} has no package= entry for {base} in {result_file}")
+                elif ver != newest_pkg[base]:
+                    if ver not in all_pkg_vers[base]:
+                        bad(f"{rel}:{lineno}: {pkg_name}={ver} not present in {result_file} (newest {base}={newest_pkg[base]})")
+                    else:
+                        bad(f"{rel}:{lineno}: {pkg_name}={ver} mismatches newest RESULT.txt {base}={newest_pkg[base]}")
+                else:
+                    ok(f"{rel}:{lineno}: {pkg_name}={ver} matches newest RESULT.txt ({base}={newest_pkg[base]})")
+
+    if pkg_checked == 0:
+        bad("no current deck/keel/rudder package versions extracted from doc files")
 
 print(f"Summary: {passes} passed, {fails} failed, {skips} skipped")
 sys.exit(1 if fails > 0 else 0)
