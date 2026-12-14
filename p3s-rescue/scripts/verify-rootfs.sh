@@ -437,6 +437,19 @@ if [ -x "${MNT}/usr/sbin/p3s-gpu-init" ] \
 else
     bad "missing GPU tools (p3s-gpu-init, p3s-gpu-accept) or glmark2-es2-wayland in rootfs"
 fi
+GPU_UNIT="${MNT}/etc/systemd/system/p3s-gpu-init.service"
+GPU_WANT="${MNT}/etc/systemd/system/multi-user.target.wants/p3s-gpu-init.service"
+GPU_WANT_TARGET=$(readlink "${GPU_WANT}" 2>/dev/null || true)
+if [ -r "${GPU_UNIT}" ] \
+   && [ -L "${GPU_WANT}" ] \
+   && { [ "${GPU_WANT_TARGET}" = "/etc/systemd/system/p3s-gpu-init.service" ] || [ "${GPU_WANT_TARGET}" = "../p3s-gpu-init.service" ]; } \
+   && grep -q 'ExecStart=/usr/sbin/p3s-gpu-init --target 4' "${GPU_UNIT}" \
+   && grep -q 'Before=greetd.service' "${GPU_UNIT}" \
+   && grep -q 'ConditionPathExists=/sys/bus/platform/devices/18500000.gpu/stage' "${GPU_UNIT}"; then
+    ok "p3s-gpu-init.service enabled before greetd.service with p3s-gpu-init --target 4 (#147, #157)"
+else
+    bad "p3s-gpu-init.service missing, not linked in multi-user.target.wants, or misconfigured"
+fi
 if [ -f "${MNT}/opt/mesa-g78/lib/aarch64-linux-gnu/libgallium-25.0.7.so" ]; then
     if strings "${MNT}/opt/mesa-g78/lib/aarch64-linux-gnu/libgallium-25.0.7.so" | grep -x 'Mali-G78' >/dev/null \
        && [ -f "${MNT}/opt/mesa-g78/share/glvnd/egl_vendor.d/50_mesa.json" ]; then

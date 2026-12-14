@@ -850,6 +850,26 @@ WantedBy=multi-user.target
 EOF
 sudo -n ln -sf /etc/systemd/system/p3s-pcie-wlan.service "${MNT}/etc/systemd/system/multi-user.target.wants/p3s-pcie-wlan.service"
 
+# Bring up Exynos2100 Mali-G78 Panfrost GPU stages 1..4 before greetd on boot (#147, #157)
+sudo -n tee "${MNT}/etc/systemd/system/p3s-gpu-init.service" > /dev/null <<'EOF'
+[Unit]
+Description=p3s: staged Exynos2100 Mali-G78 Panfrost GPU bring-up (#147)
+After=local-fs.target p3s-gadget.service
+Before=greetd.service
+Wants=local-fs.target
+ConditionPathExists=/sys/bus/platform/devices/18500000.gpu/stage
+
+[Service]
+Type=oneshot
+TimeoutStartSec=30
+ExecStart=/usr/sbin/p3s-gpu-init --target 4
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo -n ln -sf /etc/systemd/system/p3s-gpu-init.service "${MNT}/etc/systemd/system/multi-user.target.wants/p3s-gpu-init.service"
+
 sudo -n mkdir -p "${MNT}/etc/NetworkManager/system-connections"
 sudo -n chmod 0755 "${MNT}/etc/NetworkManager/system-connections"
 sudo -n tee "${MNT}/etc/NetworkManager/system-connections/.p3s-wlan-placeholder" > /dev/null <<'EOF'
