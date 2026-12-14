@@ -1781,6 +1781,15 @@ if [ -x "${SCRIPT_DIR}/test-dropbear-emergency.sh" ] && sh -n "${SCRIPT_DIR}/tes
 else
 	bad "test-dropbear-emergency.sh missing, not executable, or invalid POSIX shell syntax"
 fi
+if [ -x "${SCRIPT_DIR}/test-rootfs-drift.sh" ] && sh -n "${SCRIPT_DIR}/test-rootfs-drift.sh"; then
+	if "${SCRIPT_DIR}/test-rootfs-drift.sh" >/dev/null 2>&1; then
+		ok "test-rootfs-drift.sh passed (heredoc drift guard, positive + negative controls, skip when no live target, #163)"
+	else
+		bad "test-rootfs-drift.sh failed (#163)"
+	fi
+else
+	bad "test-rootfs-drift.sh missing, not executable, or invalid POSIX shell syntax"
+fi
 _ph_sim=$(mktemp -d)
 mkdir -p "${_ph_sim}/dri" "${_ph_sim}/bin" "${_ph_sim}/run"
 : > "${_ph_sim}/dri/card0"

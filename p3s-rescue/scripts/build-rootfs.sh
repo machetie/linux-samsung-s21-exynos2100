@@ -449,7 +449,10 @@ EOF
 sudo -n chroot "${MNT}" systemctl disable getty@tty1.service >> "${LOG}" 2>&1 || true
 sudo -n rm -f "${MNT}/etc/systemd/system/getty.target.wants/getty@tty1.service"
 
-# 10. Configure 300s idle screen-off without lock screen, sleep, or PIN in GNOME/Phosh (#63)
+# 10. Configure 300s idle screen-off without lock screen, sleep, or PIN in GNOME/Phosh (#63).
+# Authoritative repo config: /etc/dconf/db/local.d/00-no-lock (dconf local db) +
+# /usr/share/glib-2.0/schemas/99_p3s_no_lockscreen.gschema.override (GLib schema default).
+# No separate /etc/dconf/db/local.d/10-p3s-idle override is provisioned (#163).
 sudo -n mkdir -p "${MNT}/etc/dconf/profile" "${MNT}/etc/dconf/db/local.d"
 sudo -n chmod 0755 "${MNT}/etc/dconf" "${MNT}/etc/dconf/profile" "${MNT}/etc/dconf/db" "${MNT}/etc/dconf/db/local.d"
 sudo -n tee "${MNT}/etc/dconf/profile/user" > /dev/null <<'EOF'
@@ -914,6 +917,7 @@ RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
 EOF
+sudo -n chmod 0644 "${MNT}/etc/systemd/system/p3s-gpu-init.service"
 sudo -n ln -sf /etc/systemd/system/p3s-gpu-init.service "${MNT}/etc/systemd/system/multi-user.target.wants/p3s-gpu-init.service"
 
 sudo -n mkdir -p "${MNT}/etc/NetworkManager/system-connections"

@@ -512,6 +512,7 @@ GPU_UNIT="${MNT}/etc/systemd/system/p3s-gpu-init.service"
 GPU_WANT="${MNT}/etc/systemd/system/multi-user.target.wants/p3s-gpu-init.service"
 GPU_WANT_TARGET=$(readlink "${GPU_WANT}" 2>/dev/null || true)
 if [ -r "${GPU_UNIT}" ] \
+   && [ "$(sudo -n stat -c %a "${GPU_UNIT}" 2>/dev/null)" = "644" ] \
    && [ -L "${GPU_WANT}" ] \
    && { [ "${GPU_WANT_TARGET}" = "/etc/systemd/system/p3s-gpu-init.service" ] || [ "${GPU_WANT_TARGET}" = "../p3s-gpu-init.service" ]; } \
    && grep -q 'ExecStart=/usr/sbin/p3s-gpu-init --target 4' "${GPU_UNIT}" \
