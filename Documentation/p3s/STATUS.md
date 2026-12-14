@@ -13,7 +13,7 @@
 
 ✅ works · 🟡 partial or opt-in · ⚪ not measured · 🔴 not working
 
-Measured on one unit with Debian trixie and the deck, keel and rudder session. Kernel `7.3.0-p3s-rescue`, deployed build v98 (`3f3b70dc6`), docs re-measured on `main` at `7d21293c6` (2026-12-14). Results do not transfer to other units or models.
+Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha16`), keel (`0.59.0-1omnipha10`) and rudder (`0.59.0-1omnipha12`) session. Kernel `7.3.0-p3s-rescue`, deployed build v98 (`3f3b70dc6`), docs re-measured on `main` at `a8e361fbb` (2026-12-14). Results do not transfer to other units or models.
 
 ## 🧱 Core
 
