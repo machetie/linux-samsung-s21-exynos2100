@@ -54,6 +54,7 @@ setup_env() {
 	         "${d}/sys/fs/pstore" \
 	         "${d}/sys/kernel/config/usb_gadget/p3s/functions/ncm.usb0" \
 	         "${d}/sys/class/net/ncm0" \
+	         "${d}/sys/class/udc/10e00000.usb" \
 	         "${d}/proc/device-tree/soc@0/gpu@18500000" \
 	         "${d}/etc/greetd" \
 	         "${d}/usr/local/bin" \
@@ -82,6 +83,7 @@ setup_env() {
 	echo "ncm0" > "${d}/sys/kernel/config/usb_gadget/p3s/functions/ncm.usb0/ifname"
 	echo "up" > "${d}/sys/class/net/ncm0/operstate"
 	echo "1" > "${d}/sys/class/net/ncm0/carrier"
+	echo "configured" > "${d}/sys/class/udc/10e00000.usb/state"
 	: > "${d}/proc/device-tree/soc@0/gpu@18500000/dma-coherent"
 
 	cat > "${d}/proc/net_tcp" <<'EOF'
@@ -178,6 +180,7 @@ run_accept() {
 	P3S_GPU_PSTORE_DIR="${d}/sys/fs/pstore" \
 	P3S_GPU_CONFIGFS="${d}/sys/kernel/config" \
 	P3S_GPU_SYS_CLASS_NET="${d}/sys/class/net" \
+	P3S_GPU_UDC_DIR="${d}/sys/class/udc" \
 	P3S_GPU_PROC_NET_TCP="${d}/proc/net_tcp" \
 	P3S_GPU_PROC_NET_TCP6="${d}/proc/net_tcp6" \
 	P3S_GPU_GREETD_CONF="${d}/etc/greetd/config.toml" \
@@ -320,6 +323,23 @@ if [ "${rc}" -ne 0 ] && printf '%s\n' "${out}" | grep -q 'usb-ssh-degraded'; the
 	ok "case 9 (negative control, USB-SSH dropped): detected and failed"
 else
 	bad "case 9 failed (rc=${rc}): ${out}"
+fi
+
+# Case 9b: No USB cable attached (UDC state "not attached") skips USB-SSH cleanly (#159)
+c9b="${TEST_TMP}/case9b"
+setup_env "${c9b}"
+echo "not attached" > "${c9b}/sys/class/udc/10e00000.usb/state"
+echo "down" > "${c9b}/sys/class/net/ncm0/operstate"
+echo "0" > "${c9b}/sys/class/net/ncm0/carrier"
+out=$(run_accept "${c9b}" --pm-wait-ms 0 2>&1)
+rc=$?
+if [ "${rc}" -eq 0 ] \
+   && printf '%s\n' "${out}" | grep -q 'usb-ssh: skipped (no USB cable attached) (before)' \
+   && printf '%s\n' "${out}" | grep -q 'usb-ssh: skipped (no USB cable attached) (after)' \
+   && ! printf '%s\n' "${out}" | grep -q 'usb-ssh-degraded'; then
+	ok "case 9b (positive, no USB cable): UDC not attached skips USB-SSH without usb-ssh-degraded"
+else
+	bad "case 9b failed (rc=${rc}): ${out}"
 fi
 
 # Case 10: pstore crash & --ignore-prior-pstore

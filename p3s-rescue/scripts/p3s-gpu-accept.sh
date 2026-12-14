@@ -84,6 +84,7 @@ GENPD_SUMMARY="${P3S_GPU_GENPD_SUMMARY:-/sys/kernel/debug/pm_genpd/pm_genpd_summ
 PSTORE_DIR="${P3S_GPU_PSTORE_DIR:-/sys/fs/pstore}"
 CONFIGFS_DIR="${P3S_GPU_CONFIGFS:-/sys/kernel/config}"
 NET_DIR="${P3S_GPU_SYS_CLASS_NET:-/sys/class/net}"
+UDC_DIR="${P3S_GPU_UDC_DIR:-/sys/class/udc}"
 PROC_NET_TCP="${P3S_GPU_PROC_NET_TCP:-/proc/net/tcp}"
 if [ -n "${P3S_GPU_PROC_NET_TCP6:-}" ]; then
 	PROC_NET_TCP6="${P3S_GPU_PROC_NET_TCP6}"
@@ -251,11 +252,31 @@ capture_session_pids() {
 	"${PGREP_CMD}" -x "${proc_name}" 2>/dev/null | sort | tr '\n' ',' | sed 's/,$//'
 }
 
+udc_not_attached() {
+	local udc_count=0 attached_count=0 udc_state udc_f
+	for udc_f in "${UDC_DIR}"/*/state; do
+		[ -r "${udc_f}" ] || continue
+		udc_count=$((udc_count + 1))
+		udc_state=$(tr -d '\r\n' < "${udc_f}" 2>/dev/null || true)
+		if [ "${udc_state}" != "not attached" ]; then
+			attached_count=$((attached_count + 1))
+		fi
+	done
+	[ "${udc_count}" -gt 0 ] && [ "${attached_count}" -eq 0 ]
+}
+
 check_usb_ssh_health() {
 	local label="$1" out="$2"
-	local gadget_ifs="" up_count=0 ssh_procs="" ssh_ports=0
+	local gadget_ifs="" up_count=0 ssh_procs="" ssh_ports=0 udc_f udc_name udc_state
 	{
 		echo "=== USB-SSH snapshot (${label}) $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+		for udc_f in "${UDC_DIR}"/*/state; do
+			[ -r "${udc_f}" ] || continue
+			udc_name="${udc_f%/*}"
+			udc_name="${udc_name##*/}"
+			udc_state=$(tr -d '\r\n' < "${udc_f}" 2>/dev/null || echo "unknown")
+			echo "udc.${udc_name}=${udc_state}"
+		done
 		for f in "${CONFIGFS_DIR}"/usb_gadget/*/functions/ncm.*/ifname \
 		         "${CONFIGFS_DIR}"/usb_gadget/*/functions/rndis.*/ifname; do
 			[ -r "${f}" ] || continue
@@ -294,6 +315,11 @@ check_usb_ssh_health() {
 		fi
 		echo "ssh.listen_sockets=${ssh_ports}"
 	} >> "${out}"
+
+	if udc_not_attached; then
+		rec_note "usb-ssh: skipped (no USB cable attached) (${label})"
+		return 0
+	fi
 
 	if [ "${up_count}" -ge 1 ] && [ -n "${ssh_procs}" ] && [ "${ssh_ports}" -ge 1 ]; then
 		rec_pass "USB-SSH healthy (${label}): gadget_up=${up_count}, ssh_pids=[${ssh_procs}], listen=${ssh_ports}"

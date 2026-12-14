@@ -27,11 +27,13 @@ setup_env() {
 	         "${d}/sys/bus/pci/drivers/brcmfmac" \
 	         "${d}/sys/class/net/ncm0" \
 	         "${d}/sys/class/net/wlan0/device" \
+	         "${d}/sys/class/udc/10e00000.usb" \
 	         "${d}/proc" "${d}/bin"
 
 	echo "0x14e4" > "${d}/sys/bus/pci/devices/0000:01:00.0/vendor"
 	echo "0x4441" > "${d}/sys/bus/pci/devices/0000:01:00.0/device"
 	echo "up" > "${d}/sys/class/net/ncm0/operstate"
+	echo "configured" > "${d}/sys/class/udc/10e00000.usb/state"
 	echo "down" > "${d}/sys/class/net/wlan0/operstate"
 	ln -s ../../../../bus/pci/drivers/brcmfmac "${d}/sys/bus/pci/devices/0000:01:00.0/driver"
 	ln -s ../../../../bus/pci/drivers/brcmfmac "${d}/sys/class/net/wlan0/device/driver"
@@ -108,6 +110,7 @@ run_wlan() {
 	MOCK_ACTIVE_CONN_FILE="${d}/active_conn" \
 	P3S_WLAN_PCI_DIR="${d}/sys/bus/pci/devices" \
 	P3S_WLAN_NET_DIR="${d}/sys/class/net" \
+	P3S_WLAN_UDC_DIR="${d}/sys/class/udc" \
 	P3S_WLAN_PROC_NET_TCP="${d}/proc/net_tcp" \
 	P3S_WLAN_PROC_NET_TCP6="${d}/proc/net_tcp6" \
 	P3S_WLAN_IFACE_TIMEOUT="${P3S_WLAN_IFACE_TIMEOUT:-0}" \
@@ -223,6 +226,22 @@ if [ "${rc}" -ne 0 ] && printf '%s\n' "${out}" | grep -q 'usb-ssh-degraded'; the
 	ok "case 7 (negative): dropped USB-SSH detected"
 else
 	bad "case 7 failed (rc=${rc}): ${out}"
+fi
+
+# Case 7b: No USB cable attached (UDC state "not attached") skips USB-SSH cleanly (#159)
+c7b="${TEST_TMP}/c7b"
+setup_env "${c7b}"
+echo "not attached" > "${c7b}/sys/class/udc/10e00000.usb/state"
+echo "down" > "${c7b}/sys/class/net/ncm0/operstate"
+out=$(run_wlan "${c7b}" 2>&1)
+rc=$?
+if [ "${rc}" -eq 0 ] \
+   && printf '%s\n' "${out}" | grep -q 'usb-ssh: skipped (no USB cable attached) (before)' \
+   && printf '%s\n' "${out}" | grep -q 'usb-ssh: skipped (no USB cable attached) (after)' \
+   && ! printf '%s\n' "${out}" | grep -q 'usb-ssh-degraded'; then
+	ok "case 7b (positive, no USB cable): UDC not attached skips USB-SSH cleanly"
+else
+	bad "case 7b failed (rc=${rc}): ${out}"
 fi
 
 # Case 8: Delayed wlan0 creation during async firmware load

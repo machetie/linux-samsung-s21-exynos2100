@@ -56,6 +56,7 @@ done
 
 PCI_DIR="${P3S_WLAN_PCI_DIR:-/sys/bus/pci/devices}"
 NET_DIR="${P3S_WLAN_NET_DIR:-/sys/class/net}"
+UDC_DIR="${P3S_WLAN_UDC_DIR:-/sys/class/udc}"
 PROC_NET_TCP="${P3S_WLAN_PROC_NET_TCP:-/proc/net/tcp}"
 if [ -n "${P3S_WLAN_PROC_NET_TCP6:-}" ]; then
 	PROC_NET_TCP6="${P3S_WLAN_PROC_NET_TCP6}"
@@ -80,6 +81,20 @@ rec_info() { echo "INFO: $*"; }
 
 check_usb_ssh() {
 	_tag="$1"
+	_udc_count=0
+	_udc_attached=0
+	for _udc_f in "${UDC_DIR}"/*/state; do
+		[ -r "${_udc_f}" ] || continue
+		_udc_count=$((_udc_count + 1))
+		_udc_st=$(tr -d '\r\n' < "${_udc_f}" 2>/dev/null || true)
+		if [ "${_udc_st}" != "not attached" ]; then
+			_udc_attached=$((_udc_attached + 1))
+		fi
+	done
+	if [ "${_udc_count}" -gt 0 ] && [ "${_udc_attached}" -eq 0 ]; then
+		rec_info "usb-ssh: skipped (no USB cable attached) (${_tag})"
+		return 0
+	fi
 	_usb_up=0
 	for _nif in ncm0 usb0; do
 		if [ -r "${NET_DIR}/${_nif}/operstate" ]; then
