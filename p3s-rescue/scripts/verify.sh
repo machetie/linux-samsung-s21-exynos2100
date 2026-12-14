@@ -176,6 +176,19 @@ fi
 section "initramfs contents"
 CPIO_DIR=$(mktemp -d)
 (cd "${CPIO_DIR}" && gzip -dc "${INITRAMFS}" | cpio -idm --no-absolute-filenames >/dev/null 2>&1)
+_cpio_entry_exists() {
+	local root="$1" cur="${1}/${2}" depth=0 tgt
+	while [ -L "${cur}" ]; do
+		depth=$((depth + 1))
+		[ "${depth}" -le 16 ] || return 1
+		tgt=$(readlink "${cur}") || return 1
+		case "${tgt}" in
+		/*) cur="${root}${tgt}" ;;
+		*)  cur="${cur%/*}/${tgt}" ;;
+		esac
+	done
+	[ -e "${cur}" ]
+}
 for f in init bin/busybox bin/insmod bin/lsmod bin/rmmod bin/modprobe bin/depmod bin/mktemp bin/mkfifo sbin/switch_root \
          sbin/e2fsck sbin/fsck.ext4 usr/sbin/dropbear usr/bin/dropbearkey usr/bin/sudo \
          usr/lib/p3s-gadget.sh usr/lib/p3s-pcie.sh usr/lib/p3s-gpu.sh usr/bin/rescue-menu usr/bin/rescue-menu-keys \
@@ -188,7 +201,7 @@ for f in init bin/busybox bin/insmod bin/lsmod bin/rmmod bin/modprobe bin/depmod
          etc/rescue.conf etc/e2fsck.conf etc/sudoers etc/systemd/network/10-gadget.link \
          lib/modules/p3s/phy-exynos-ufs.ko lib/modules/p3s/ufshcd-core.ko \
          lib/modules/p3s/ufshcd-pltfrm.ko lib/modules/p3s/ufs-exynos.ko; do
-	if [ -e "${CPIO_DIR}/${f}" ]; then
+	if _cpio_entry_exists "${CPIO_DIR}" "${f}"; then
 		ok "cpio has /${f}"
 	else
 		bad "cpio missing /${f}"
