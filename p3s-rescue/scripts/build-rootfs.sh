@@ -318,7 +318,7 @@ fi
 
 sudo -n tee "${MNT}/usr/local/bin/p3s-phosh-check" > /dev/null <<'EOF'
 #!/bin/sh
-# Non-destructive Phosh / simpledrm / Pixman diagnostic check (#51).
+# Non-destructive Omnipha / Phosh / simpledrm diagnostic check (#51, #160).
 set -u
 
 SHOT_PATH=""
@@ -333,30 +333,76 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-echo "=== systemd greetd & mobi.phosh.Shell ==="
-systemctl is-active greetd.service 2>&1 || true
-systemctl --user -M rescue@ is-active deck.service mobi.phosh.Shell.service 2>&1 || true
-echo "=== DRM / fb0 ==="
-ls -la /dev/dri/ 2>&1 || true
-[ -r /sys/class/graphics/fb0/blank ] && echo "fb0/blank=$(cat /sys/class/graphics/fb0/blank)"
-echo "=== processes ==="
-pgrep -a 'keel|deck|rudder|phoc|phosh|squeekboard|greetd' 2>&1 || true
-PHOC_PID=$(pgrep -x keel 2>/dev/null | head -n1 || pgrep -x phoc 2>/dev/null | head -n1 || true)
-if [ -n "${PHOC_PID}" ] && [ -r "/proc/${PHOC_PID}/environ" ]; then
-    echo "=== compositor environ ==="
-    tr '\0' '\n' < "/proc/${PHOC_PID}/environ" | grep -E '^(WLR_|LIBGL_|GSK_|XDG_|WAYLAND_)' || true
+PROC_DIR="${P3S_PROC_DIR:-/proc}"
+SYSTEMCTL_CMD="${P3S_SYSTEMCTL_CMD:-systemctl}"
+PGREP_CMD="${P3S_PGREP_CMD:-pgrep}"
+JOURNALCTL_CMD="${P3S_JOURNALCTL_CMD:-journalctl}"
+DRI_DIR="${P3S_DRI_DIR:-/dev/dri}"
+FB_BLANK="${P3S_FB_BLANK:-/sys/class/graphics/fb0/blank}"
+EXPECTED_KEEL="${P3S_EXPECTED_KEEL:-/usr/bin/keel}"
+EXPECTED_DECK="${P3S_EXPECTED_DECK:-/usr/libexec/deck}"
+EXPECTED_RUDDER="${P3S_EXPECTED_RUDDER:-/usr/bin/rudder}"
+
+scan_exe() {
+    expected="$1"
+    for proc_exe in "${PROC_DIR}"/[0-9]*/exe; do
+        [ -e "${proc_exe}" ] || continue
+        exe=$(readlink -f "${proc_exe}" 2>/dev/null || { [ "${PROC_DIR}" = "/proc" ] && command -v sudo >/dev/null 2>&1 && sudo -n readlink -f "${proc_exe}" 2>/dev/null; } || true)
+        if [ "${exe}" = "${expected}" ]; then
+            pid=${proc_exe#"${PROC_DIR}/"}
+            pid=${pid%/exe}
+            printf '%s(%s)' "${pid}" "${exe}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+echo "=== systemd greetd & shell (/proc/*/exe) ==="
+GREETD_STATE=$("${SYSTEMCTL_CMD}" is-active greetd.service 2>&1 | tr '\n' ' ' | sed 's/[[:space:]]*$//' || true)
+printf 'greetd=%s\n' "${GREETD_STATE:-unknown}"
+KEEL_HIT=$(scan_exe "${EXPECTED_KEEL}" || true)
+DECK_HIT=$(scan_exe "${EXPECTED_DECK}" || true)
+RUDDER_HIT=$(scan_exe "${EXPECTED_RUDDER}" || true)
+if [ -n "${KEEL_HIT}" ] && [ -n "${DECK_HIT}" ] && [ -n "${RUDDER_HIT}" ]; then
+    echo "shell=running"
+    printf 'usr_procs: keel=%s deck=%s rudder=%s\n' "${KEEL_HIT}" "${DECK_HIT}" "${RUDDER_HIT}"
+else
+    echo "shell=down"
+    MISSING_PROCS=""
+    [ -n "${KEEL_HIT}" ] || MISSING_PROCS="${MISSING_PROCS} keel!=${EXPECTED_KEEL}"
+    [ -n "${DECK_HIT}" ] || MISSING_PROCS="${MISSING_PROCS} deck!=${EXPECTED_DECK}"
+    [ -n "${RUDDER_HIT}" ] || MISSING_PROCS="${MISSING_PROCS} rudder!=${EXPECTED_RUDDER}"
+    printf 'usr_procs_missing:%s\n' "${MISSING_PROCS}"
 fi
-PHOSH_PID=$(pgrep -x deck 2>/dev/null | head -n1 || pgrep -x phosh 2>/dev/null | head -n1 || true)
-if [ -n "${PHOSH_PID}" ] && [ -r "/proc/${PHOSH_PID}/cmdline" ]; then
+DECK_UNIT_STATE=$("${SYSTEMCTL_CMD}" --user -M rescue@ is-active deck.service 2>&1 | tr '\n' ' ' | sed 's/[[:space:]]*$//' || true)
+PHOSH_UNIT_STATE=$("${SYSTEMCTL_CMD}" --user -M rescue@ is-active mobi.phosh.Shell.service 2>&1 | tr '\n' ' ' | sed 's/[[:space:]]*$//' || true)
+printf 'unit_state_supplementary (static, not activated by this session): deck.service=%s mobi.phosh.Shell.service=%s\n' \
+    "${DECK_UNIT_STATE:-unknown}" "${PHOSH_UNIT_STATE:-unknown}"
+
+echo "=== DRM / fb0 ==="
+ls -la "${DRI_DIR}/" 2>&1 || true
+[ -r "${FB_BLANK}" ] && echo "fb0/blank=$(cat "${FB_BLANK}")"
+echo "=== processes ==="
+"${PGREP_CMD}" -a 'keel|deck|rudder|phoc|phosh|squeekboard|greetd' 2>&1 || true
+PHOC_PID="${KEEL_HIT%%(*}"
+[ -n "${PHOC_PID}" ] || PHOC_PID=$("${PGREP_CMD}" -x keel 2>/dev/null | head -n1 || "${PGREP_CMD}" -x phoc 2>/dev/null | head -n1 || true)
+if [ -n "${PHOC_PID}" ] && [ -r "${PROC_DIR}/${PHOC_PID}/environ" ]; then
+    echo "=== compositor environ ==="
+    tr '\0' '\n' < "${PROC_DIR}/${PHOC_PID}/environ" | grep -E '^(WLR_|LIBGL_|GSK_|XDG_|WAYLAND_)' || true
+fi
+PHOSH_PID="${DECK_HIT%%(*}"
+[ -n "${PHOSH_PID}" ] || PHOSH_PID=$("${PGREP_CMD}" -x deck 2>/dev/null | head -n1 || "${PGREP_CMD}" -x phosh 2>/dev/null | head -n1 || true)
+if [ -n "${PHOSH_PID}" ] && [ -r "${PROC_DIR}/${PHOSH_PID}/cmdline" ]; then
     echo "=== shell cmdline ==="
-    tr '\0' ' ' < "/proc/${PHOSH_PID}/cmdline"
+    tr '\0' ' ' < "${PROC_DIR}/${PHOSH_PID}/cmdline"
     echo ""
 fi
 echo "=== compositor journal ==="
-journalctl -b -t keel -t phoc -n 25 --no-pager 2>&1 || true
+"${JOURNALCTL_CMD}" -b -t keel -t phoc -n 25 --no-pager 2>&1 || true
 
 UID_NUM=$(id -u rescue 2>/dev/null || echo 1000)
-RT_DIR="/run/user/${UID_NUM}"
+RT_DIR="${P3S_RUN_USER_DIR:-/run/user/${UID_NUM}}"
 WL_SOCK=$(find "${RT_DIR}" -maxdepth 1 -name 'wayland-*' ! -name '*.lock' -print 2>/dev/null | head -n1 || true)
 if [ -n "${WL_SOCK}" ]; then
     WL_DISP=$(basename "${WL_SOCK}")
