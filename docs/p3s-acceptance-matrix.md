@@ -1,6 +1,6 @@
 # Samsung Galaxy S21 Ultra (`p3s` / `mb011`) — Acceptance Matrix (Issues #12, #13, #47–#52, #54, #56, #58–#62, #70, #129, #136, #141, #143, #146, #147, #151, #155, #157, #158)
 
-Base commit: `9d7766ba4` (older than `main` HEAD; rootfs recipe changed after `20d4bf764` in `db087c287` and `9d7766ba4`; docs/host-test only since; Touch ancestry `4e88e3efa` preserved).
+Base commit: `f76260766` (older than `main` HEAD; rootfs recipe updated in `db087c287`, `9d7766ba4`, `f76260766`; docs/host-test only since; Touch ancestry `4e88e3efa` preserved).
 No secrets, PSKs, or new firmware binaries are stored in this document or repository.
 
 ## Summary Acceptance Table
