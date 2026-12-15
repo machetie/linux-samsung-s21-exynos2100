@@ -79,6 +79,7 @@ jobs:
             test-haptic-audit.sh
             test-harx-inspect.sh
             test-make-guard.sh
+            test-modem-audit.sh
             test-omnipha-accept.sh
             test-oot-module-build.sh
             test-p3s-omnipha-sync.sh
