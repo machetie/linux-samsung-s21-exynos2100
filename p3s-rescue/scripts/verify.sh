@@ -2512,7 +2512,13 @@ fi
 
 section "packaged boot.img (if present)"
 BOOTIMG="${OUTDIR}/boot.img"
-AVBTOOL="${P3S_AVBTOOL:-/home/gregor/.local/var/pmbootstrap/chroot_native/usr/bin/avbtool}"
+if [ -n "${P3S_AVBTOOL:-}" ]; then
+	AVBTOOL="${P3S_AVBTOOL}"
+elif command -v avbtool >/dev/null 2>&1; then
+	AVBTOOL=$(command -v avbtool)
+else
+	AVBTOOL="${RESCUE_DIR}/tools/avbtool"
+fi
 if [ -s "${BOOTIMG}" ]; then
 	if [ "$(stat -c %s "${BOOTIMG}")" = "67108864" ]; then
 		ok "boot.img size is 67108864 bytes"

@@ -31,7 +31,13 @@ OS_PATCH_LEVEL="${P3S_OS_PATCH_LEVEL:-2026-01}"
 ROLLBACK_INDEX="${P3S_ROLLBACK_INDEX:-0}"
 PARTITION_SIZE="${P3S_PARTITION_SIZE:-67108864}"
 CMDLINE="${P3S_CMDLINE:-androidboot.selinux=permissive loop.max_part=7}"
-AVBTOOL="${P3S_AVBTOOL:-/home/gregor/.local/var/pmbootstrap/chroot_native/usr/bin/avbtool}"
+if [ -n "${P3S_AVBTOOL:-}" ]; then
+	AVBTOOL="${P3S_AVBTOOL}"
+elif command -v avbtool >/dev/null 2>&1; then
+	AVBTOOL=$(command -v avbtool)
+else
+	AVBTOOL="${RESCUE_DIR}/tools/avbtool"
+fi
 
 while [ $# -gt 0 ]; do
 	case "$1" in

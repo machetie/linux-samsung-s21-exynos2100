@@ -28,7 +28,15 @@
 
 set -euo pipefail
 
-AVBTOOL="${P3S_AVBTOOL:-/home/gregor/.local/var/pmbootstrap/chroot_native/usr/bin/avbtool}"
+SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
+RESCUE_DIR=$(cd -- "${SCRIPT_DIR}/.." && pwd)
+if [ -n "${P3S_AVBTOOL:-}" ]; then
+	AVBTOOL="${P3S_AVBTOOL}"
+elif command -v avbtool >/dev/null 2>&1; then
+	AVBTOOL=$(command -v avbtool)
+else
+	AVBTOOL="${RESCUE_DIR}/tools/avbtool"
+fi
 PKG_DIR=""
 REF_DIR=""
 DTB_PROFILE="audio-scaffold"

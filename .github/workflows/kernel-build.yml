@@ -29,7 +29,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison flex gcc-aarch64-linux-gnu libelf-dev libssl-dev make python3
+            bc bison flex gcc-aarch64-linux-gnu libelf-dev libssl-dev make mkbootimg python3
 
       - name: Configure p3s_rescue_defconfig
         run: |
@@ -46,3 +46,21 @@ jobs:
           make -j"${jobs}" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- vmlinux modules
           make -j"${jobs}" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- Image
           ls -lh arch/arm64/boot/Image arch/arm64/boot/dts/exynos/exynos2100-p3s.dtb
+
+      - name: Package and verify boot.img
+        run: |
+          set -euo pipefail
+          CI_OUT=$(mktemp -d)
+          trap 'rm -rf "${CI_OUT}"' EXIT
+          mkdir -p "${CI_OUT}/kbuild/arch/arm64/boot/dts/exynos" "${CI_OUT}/work"
+          cp arch/arm64/boot/Image "${CI_OUT}/kbuild/arch/arm64/boot/Image"
+          cp arch/arm64/boot/dts/exynos/exynos2100-p3s.dtb \
+            "${CI_OUT}/kbuild/arch/arm64/boot/dts/exynos/exynos2100-p3s.dtb"
+          bash p3s-rescue/scripts/test-package-bootimg.sh \
+            --make-ci-initramfs "${CI_OUT}/work/initramfs.cpio.gz"
+          env P3S_OUTDIR="${CI_OUT}" \
+              P3S_AVBTOOL="${PWD}/p3s-rescue/tools/avbtool" \
+              P3S_STOCK_BOOT=/nonexistent \
+            bash p3s-rescue/scripts/package-bootimg.sh --outdir "${CI_OUT}"
+          env P3S_AVBTOOL="${PWD}/p3s-rescue/tools/avbtool" \
+            bash p3s-rescue/scripts/test-package-bootimg.sh --verify-outdir "${CI_OUT}"

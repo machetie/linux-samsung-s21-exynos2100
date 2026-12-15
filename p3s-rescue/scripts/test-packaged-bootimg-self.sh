@@ -8,9 +8,18 @@
 # PKG_RESULT=PASS or PKG_RESULT=FAIL stage=... line.
 #
 # Usage:
-#   p3s-rescue/scripts/test-packaged-bootimg-self.sh
+#   p3s-rescue/scripts/test-packaged-bootimg-self.sh [--allow-missing-fixtures]
 
 set -euo pipefail
+
+ALLOW_MISSING=0
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	--allow-missing-fixtures) ALLOW_MISSING=1; shift ;;
+	-h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+	*) echo "unknown argument: $1" >&2; exit 2 ;;
+	esac
+done
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
 # shellcheck source=p3s-data-root.sh
@@ -30,8 +39,11 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 bash -n "${VERIFY_PKG}"
 for d in "${V84B_DIR}" "${V83_DIR}"; do
 	if [ ! -s "${d}/boot.img" ]; then
-		echo "SKIP: missing packaged boot.img fixture (${d}/boot.img)"
-		exit 0
+		if [ "${ALLOW_MISSING}" -eq 1 ]; then
+			echo "SKIP: missing packaged boot.img fixture (${d}/boot.img)"
+			exit 0
+		fi
+		fail "missing packaged boot.img fixture (${d}/boot.img); refusing zero-assertion pass (pass --allow-missing-fixtures only for manual Class-(c) runs)"
 	fi
 done
 

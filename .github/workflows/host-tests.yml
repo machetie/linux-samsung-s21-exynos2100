@@ -28,7 +28,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            binutils-aarch64-linux-gnu dropbear-bin e2fsprogs lz4 python3-yaml shellcheck
+            binutils-aarch64-linux-gnu dropbear-bin e2fsprogs lz4 mkbootimg python3-yaml shellcheck
 
       - name: Check CI test script coverage
         run: sh p3s-rescue/scripts/test-ci-coverage.sh
@@ -80,6 +80,7 @@ jobs:
             test-omnipha-accept.sh
             test-oot-module-build.sh
             test-p3s-omnipha-sync.sh
+            test-package-bootimg.sh
             test-panel-accept.sh
             test-pcie-init.sh
             test-phosh-check.sh
@@ -125,8 +126,8 @@ jobs:
           cat <<'EOF'
           SKIPPED_IN_CI (Class-(c): requires live device, kernel build OUTDIR, host chroot/fixtures, or $HOME/github_repos checkout):
             - test-ufs-rw.sh (live device SSH + explicit --confirm / UFS safety)
-            - test-packaged-bootimg.sh (built OUTDIR boot.img, avbtool, unpack_bootimg)
-            - test-packaged-bootimg-self.sh (read-only packaged boot.img fixtures under P3S_DATA_ROOT)
+            - test-packaged-bootimg.sh (requires built OUTDIR + proprietary brcm firmware blobs; packaging round-trip + AVB/unpack_bootimg covered by Class-(a) packaging self-test and Kernel Build workflow)
+            - test-packaged-bootimg-self.sh (requires private P3S_DATA_ROOT v84b/v83 boot.img fixtures; fails closed unless --allow-missing-fixtures is passed; packaging/AVB self-tests covered in Class-(a))
             - test-omnipha-headless-e2e.sh (staged Omnipha .debs + arm64 chroot under P3S_DATA_ROOT)
             - test-omnipha-sync-timer.sh (systemd-analyze verify expects $HOME/github_repos/... unit path)
           EOF
