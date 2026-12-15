@@ -1630,6 +1630,17 @@ else
 	bad "test-camera-audit.sh missing, not executable, or invalid syntax"
 fi
 
+section "Backlight HBM documented-limit audit (#207)"
+if [ -x "${SCRIPT_DIR}/test-backlight-hbm-audit.sh" ] && sh -n "${SCRIPT_DIR}/test-backlight-hbm-audit.sh"; then
+	if "${SCRIPT_DIR}/test-backlight-hbm-audit.sh" >/dev/null 2>&1; then
+		ok "test-backlight-hbm-audit.sh passed (DBV 8..2047 normal WRCTRLD/ELVSS limit documented; no unbacked HBM write/sysfs/DT promotion)"
+	else
+		bad "test-backlight-hbm-audit.sh failed"
+	fi
+else
+	bad "test-backlight-hbm-audit.sh missing, not executable, or invalid syntax"
+fi
+
 section "Display DPU / s6e3had audit (#205)"
 if [ -x "${SCRIPT_DIR}/test-display-audit.sh" ] && sh -n "${SCRIPT_DIR}/test-display-audit.sh"; then
 	if "${SCRIPT_DIR}/test-display-audit.sh" >/dev/null 2>&1; then

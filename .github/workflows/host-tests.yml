@@ -60,6 +60,7 @@ jobs:
             test-amp-status.sh
             test-apps-setup.sh
             test-audio-accept.sh
+            test-backlight-hbm-audit.sh
             test-blank-cycles.sh
             test-blank-diag.sh
             test-bt-audio-status.sh
