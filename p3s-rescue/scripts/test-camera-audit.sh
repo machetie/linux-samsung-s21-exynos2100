@@ -113,6 +113,12 @@ check_repo() {
 		bad "STATUS.md Front camera row missing ⚪ or #199 citation"
 	fi
 
+	if grep -qE '^\|[[:space:]]*⚪[[:space:]]*\|[[:space:]]*Rear cameras[[:space:]]*\|.*#201' "$status_md"; then
+		ok "STATUS.md keeps Rear cameras at ⚪ with #201 audit note"
+	else
+		bad "STATUS.md Rear cameras row missing ⚪ or #201 citation"
+	fi
+
 	cam_detail=$(grep -E '^\|[[:space:]]*Front camera[[:space:]]*\|' "$details_md" || true)
 	if [ -n "$cam_detail" ] && \
 		printf '%s\n' "$cam_detail" | grep -q '⚪' && \
@@ -126,6 +132,22 @@ check_repo() {
 		ok "status-details.md documents #199 camera wiring and mainline blockers"
 	else
 		bad "status-details.md Front camera row incomplete for #199"
+	fi
+
+	rcam_detail=$(grep -E '^\|[[:space:]]*Rear cameras[[:space:]]*\|' "$details_md" || true)
+	if [ -n "$rcam_detail" ] && \
+		printf '%s\n' "$rcam_detail" | grep -q '⚪' && \
+		printf '%s\n' "$rcam_detail" | grep -q '#201' && \
+		printf '%s\n' "$rcam_detail" | grep -q 'S5KHM3' && \
+		printf '%s\n' "$rcam_detail" | grep -q 'S5KHM1' && \
+		printf '%s\n' "$rcam_detail" | grep -q 'IMX563' && \
+		printf '%s\n' "$rcam_detail" | grep -q 'SAK3J1' && \
+		printf '%s\n' "$rcam_detail" | grep -q 'samsung,exynos-is-cis-hm3' && \
+		printf '%s\n' "$rcam_detail" | grep -q 'rear_eeprom@50' && \
+		printf '%s\n' "$rcam_detail" | grep -q 'CONFIG_MEDIA_SUPPORT'; then
+		ok "status-details.md documents #201 rear cameras wiring and mainline blockers"
+	else
+		bad "status-details.md Rear cameras row incomplete for #201"
 	fi
 }
 
@@ -186,6 +208,16 @@ run_negative_controls() {
 		bad "negative control 4 failed: unmeasured ✅ Front camera row was accepted"
 	else
 		ok "negative control 4 rejected unmeasured ✅ Front camera row"
+	fi
+
+	# Case 5: STATUS.md marks Rear cameras green without measurement
+	case5="${tmp_base}/case5"
+	make_fixture_repo "$case5"
+	sed -i 's/^| ⚪ | Rear cameras |/| ✅ | Rear cameras |/' "${case5}/Documentation/p3s/STATUS.md"
+	if "$SCRIPT_PATH" --repo "$case5" --no-self-test >/dev/null 2>&1; then
+		bad "negative control 5 failed: unmeasured ✅ Rear cameras row was accepted"
+	else
+		ok "negative control 5 rejected unmeasured ✅ Rear cameras row"
 	fi
 
 	rm -rf -- "$tmp_base"
