@@ -13,7 +13,7 @@
 
 ✅ works · 🟡 partial or opt-in · ⚪ not measured · 🔴 not working
 
-Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build v99 (`c5ee11e95`), docs re-measured on `main` at `671594cff` (older than `main` HEAD; host-test/docs only since, 2026-12-15). Results do not transfer to other units or models.
+Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build v99 (`c5ee11e95`), docs re-measured on `main` at `158c3e8c1` (older than `main` HEAD; host-test/docs only since, 2026-12-15). Results do not transfer to other units or models.
 
 ## 🧱 Core
 
@@ -25,7 +25,7 @@ Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel
 | ✅ | Power key | Wake from blank measured | |
 | ⚪ | Volume keys | `gpio-keys` (`event2`, keys 114–115, IRQ 96–97) registered, 0 IRQs; physical press not measured | |
 | 🟡 | RTC | `rtc0`, warm reboot drift 0 s and 1 s | Cold start |
-| 🟡 | Thermal | 4 SoC zones 41–43 °C idle; GPU devfreq cooling (`82.875–130 MHz`, `85/95 °C` passive) | CPUFreq / CPU cooling |
+| 🟡 | Thermal | 4 SoC zones 41–43 °C idle; GPU devfreq cooling (`82.875–130 MHz`, `85/95 °C` passive) | CPUFreq / CPU cooling (no CPU OPPs or Exynos 2100 ACPM DVFS IDs, #203) |
 | 🔴 | Suspend | Not supported, deferred by owner | |
 
 ## 🖥️ Display and input

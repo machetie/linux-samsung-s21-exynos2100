@@ -1630,6 +1630,17 @@ else
 	bad "test-camera-audit.sh missing, not executable, or invalid syntax"
 fi
 
+section "CPUFreq / CPU cooling audit (#203)"
+if [ -x "${SCRIPT_DIR}/test-cpufreq-audit.sh" ] && sh -n "${SCRIPT_DIR}/test-cpufreq-audit.sh"; then
+	if "${SCRIPT_DIR}/test-cpufreq-audit.sh" >/dev/null 2>&1; then
+		ok "test-cpufreq-audit.sh passed (CPUFreq/OPP/ACPM DVFS IDs limit documented; no unbacked CONFIG_CPU_FREQ or fabricated OPPs)"
+	else
+		bad "test-cpufreq-audit.sh failed"
+	fi
+else
+	bad "test-cpufreq-audit.sh missing, not executable, or invalid syntax"
+fi
+
 section "S6SY792 touchscreen on hsi2c@105d0000 (#12)"
 for sym in CONFIG_INPUT_TOUCHSCREEN CONFIG_TOUCHSCREEN_S6SY761 CONFIG_INPUT_UINPUT CONFIG_I2C_CHARDEV CONFIG_MFD_SEC_I2C CONFIG_REGULATOR_S2DOS05; do
 	require_cfg "${sym#CONFIG_}" y

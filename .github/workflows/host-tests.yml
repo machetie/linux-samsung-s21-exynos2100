@@ -68,6 +68,7 @@ jobs:
             test-calliope-spike.sh
             test-camera-audit.sh
             test-ci-coverage.sh
+            test-cpufreq-audit.sh
             test-data-root.sh
             test-deploy-omnipha-debs.sh
             test-deploy-omnipha.sh
