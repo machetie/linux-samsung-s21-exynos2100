@@ -64,6 +64,7 @@ jobs:
             test-blank-cycles.sh
             test-blank-diag.sh
             test-bt-audio-status.sh
+            test-bt-pairing-audit.sh
             test-build-omnipha-debs.sh
             test-calliope-spike-gate.sh
             test-calliope-spike.sh

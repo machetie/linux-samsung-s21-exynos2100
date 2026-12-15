@@ -31,3 +31,4 @@
 [AUDIO_ACCEPT_FLAKE_209] ts=2026-12-15T19:15:00Z verdict=PASS issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/209 commit=19f7c2189 verify=433/0
 [LIGHT_CALIB_211] ts=2026-12-15T19:47:00Z verdict=PASS_DOCUMENTED_LIMIT issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/211 commit=39e9b4749 verify=434/0
 [WLAN_FW_213] ts=2026-12-15T20:32:00Z verdict=PASS_DOCUMENTED_LIMIT issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/213 commit=4a945f5e9 verify=435/0
+[BT_PAIRING_215] ts=2026-12-15T21:17:00Z verdict=PASS_DOCUMENTED_LIMIT issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/215 commit=479c64489 verify=436/0
