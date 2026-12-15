@@ -97,7 +97,9 @@ for s in "${SUITES[@]}"; do
 done
 grep -q '^ACCEPTANCE_SUMMARY status=PASS passed=9 failed=0 total=9 boot_id=11111111-1111-1111-1111-111111111111$' "${C1_OUT}" || fail "missing PASS summary"
 C1_LOG_PATH=$(sed -n 's/^LOG_PATH=//p' "${C1_OUT}")
-[ -n "${C1_LOG_PATH}" ] && [ -s "${C1_LOG_PATH}" ] || fail "missing log file at LOG_PATH=${C1_LOG_PATH}"
+if [ -z "${C1_LOG_PATH}" ] || [ ! -s "${C1_LOG_PATH}" ]; then
+	fail "missing log file at LOG_PATH=${C1_LOG_PATH}"
+fi
 grep -q '^ACCEPTANCE_SUMMARY status=PASS' "${C1_LOG_PATH}" || fail "log file missing summary"
 ok "all 9 suites pass in exact fixed order and write timestamped log"
 

@@ -24,14 +24,27 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install minimal host tools for rootfs tests
+      - name: Install minimal host tools and shellcheck for rootfs/script checks
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            binutils-aarch64-linux-gnu dropbear-bin e2fsprogs lz4
+            binutils-aarch64-linux-gnu dropbear-bin e2fsprogs lz4 shellcheck
 
       - name: Check CI test script coverage
         run: sh p3s-rescue/scripts/test-ci-coverage.sh
+
+      # Gate on -S error (shellcheck 0.10.0 baseline after test-acceptance.sh SC2015 fix:
+      # 0 errors, 33 pre-existing warnings, 122 info, 126 style across
+      # p3s-rescue/scripts/*.sh and p3s-rescue/initramfs/init) so pre-existing
+      # warnings/info noise does not break main while new errors and script-internal
+      # `command -v shellcheck` gates (test-acceptance, test-blank-cycles,
+      # test-pwrkey-latency) run and fail closed on regressions.
+      - name: Run shellcheck on p3s-rescue scripts and init
+        run: |
+          set -euo pipefail
+          shellcheck --version
+          shellcheck -x -P p3s-rescue/scripts -S error \
+            p3s-rescue/scripts/*.sh p3s-rescue/initramfs/init
 
       - name: Run Class-(a) standalone host tests
         run: |
