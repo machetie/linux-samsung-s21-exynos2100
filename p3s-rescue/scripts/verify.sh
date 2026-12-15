@@ -1630,6 +1630,17 @@ else
 	bad "test-camera-audit.sh missing, not executable, or invalid syntax"
 fi
 
+section "WLAN BCM4389 firmware shipping limit audit (#213)"
+if [ -x "${SCRIPT_DIR}/test-wlan-fw-audit.sh" ] && sh -n "${SCRIPT_DIR}/test-wlan-fw-audit.sh"; then
+	if "${SCRIPT_DIR}/test-wlan-fw-audit.sh" >/dev/null 2>&1; then
+		ok "test-wlan-fw-audit.sh passed (zero tracked BCM4389/HCD/NVRAM blobs; .gitignore and P3S_REQUIRE_WLAN_FW:-0 intact)"
+	else
+		bad "test-wlan-fw-audit.sh failed"
+	fi
+else
+	bad "test-wlan-fw-audit.sh missing, not executable, or invalid syntax"
+fi
+
 section "Light sensor calibration limit audit (#211)"
 if [ -x "${SCRIPT_DIR}/test-light-calib-audit.sh" ] && sh -n "${SCRIPT_DIR}/test-light-calib-audit.sh"; then
 	if "${SCRIPT_DIR}/test-light-calib-audit.sh" >/dev/null 2>&1; then
