@@ -41,6 +41,7 @@ bad() { printf 'FAIL: %s\n' "$*" >&2; FAIL=$((FAIL + 1)); }
 
 WORK=$(mktemp -d)
 cleanup() {
+    chmod 0700 "${WORK}/run_unreadable" 2>/dev/null || true
     rm -rf "${WORK}"
 }
 trap cleanup EXIT INT TERM
@@ -126,6 +127,7 @@ chmod 0755 "${MOCK_BIN}/pgrep" "${MOCK_BIN}/journalctl"
 
 run_probe() {
     proc_dir="$1"
+    run_user_dir="${2:-${MOCK_RUN}}"
     PATH="${MOCK_BIN}:${PATH}" \
     P3S_PROC_DIR="${proc_dir}" \
     P3S_SYSTEMCTL_CMD="${MOCK_BIN}/systemctl" \
@@ -133,7 +135,7 @@ run_probe() {
     P3S_JOURNALCTL_CMD="${MOCK_BIN}/journalctl" \
     P3S_DRI_DIR="${MOCK_DRI}" \
     P3S_FB_BLANK="${MOCK_FB}" \
-    P3S_RUN_USER_DIR="${MOCK_RUN}" \
+    P3S_RUN_USER_DIR="${run_user_dir}" \
     P3S_EXPECTED_KEEL="${MOCK_ROOT}/usr/bin/keel" \
     P3S_EXPECTED_DECK="${MOCK_ROOT}/usr/libexec/deck" \
     P3S_EXPECTED_RUDDER="${MOCK_ROOT}/usr/bin/rudder" \
@@ -196,7 +198,19 @@ else
     bad "partial stack negative control failed: ${OUT_PART}"
 fi
 
-# 4. Ensure verify-rootfs.sh validates built image p3s-phosh-check matches build-rootfs.sh.
+# 4. Negative control 3: unreadable P3S_RUN_USER_DIR must report permission denied, not "none under".
+MOCK_RUN_UNREADABLE="${WORK}/run_unreadable"
+mkdir -p "${MOCK_RUN_UNREADABLE}"
+chmod 000 "${MOCK_RUN_UNREADABLE}"
+OUT_UNREADABLE=$(run_probe "${PROC_RUN}" "${MOCK_RUN_UNREADABLE}") || true
+if printf '%s\n' "${OUT_UNREADABLE}" | grep -qx "wayland socket: ${MOCK_RUN_UNREADABLE} not readable (permission denied)" \
+   && ! printf '%s\n' "${OUT_UNREADABLE}" | grep -q 'none under'; then
+    ok "unreadable P3S_RUN_USER_DIR reports permission denied instead of none under"
+else
+    bad "unreadable P3S_RUN_USER_DIR negative control failed: ${OUT_UNREADABLE}"
+fi
+
+# 5. Ensure verify-rootfs.sh validates built image p3s-phosh-check matches build-rootfs.sh.
 if [ -r "${VERIFY_ROOTFS}" ] \
    && grep -q 'p3s-phosh-check in rootfs matches build-rootfs.sh' "${VERIFY_ROOTFS}" \
    && grep -q 'sudo -n cmp -s "\${CHECK_EXPECTED}" "\${MNT}/usr/local/bin/p3s-phosh-check"' "${VERIFY_ROOTFS}"; then

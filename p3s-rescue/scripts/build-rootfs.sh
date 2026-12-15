@@ -329,7 +329,7 @@ fi
 
 sudo -n tee "${MNT}/usr/local/bin/p3s-phosh-check" > /dev/null <<'EOF'
 #!/bin/sh
-# Non-destructive Omnipha / Phosh / simpledrm diagnostic check (#51, #160).
+# Non-destructive Omnipha / Phosh / simpledrm diagnostic check (#51, #160, #184).
 set -u
 
 SHOT_PATH=""
@@ -412,17 +412,43 @@ fi
 echo "=== compositor journal ==="
 "${JOURNALCTL_CMD}" -b -t keel -t phoc -n 25 --no-pager 2>&1 || true
 
+run_wayland_probe() {
+    wl_use_sudo="$1"
+    wl_disp="$2"
+    set -- env XDG_RUNTIME_DIR="${RT_DIR}" WAYLAND_DISPLAY="${wl_disp}"
+    if [ "${wl_use_sudo}" = "1" ]; then
+        set -- sudo -n "$@"
+    fi
+    echo "=== wlr-randr (${wl_disp}) ==="
+    "$@" wlr-randr 2>&1 || true
+    if [ -n "${SHOT_PATH}" ] && command -v grim >/dev/null 2>&1; then
+        "$@" grim "${SHOT_PATH}" && ls -lh "${SHOT_PATH}"
+    fi
+}
+
 UID_NUM=$(id -u rescue 2>/dev/null || echo 1000)
 RT_DIR="${P3S_RUN_USER_DIR:-/run/user/${UID_NUM}}"
-WL_SOCK=$(find "${RT_DIR}" -maxdepth 1 -name 'wayland-*' ! -name '*.lock' -print 2>/dev/null | head -n1 || true)
-if [ -n "${WL_SOCK}" ]; then
-    WL_DISP=$(basename "${WL_SOCK}")
-    echo "=== wlr-randr (${WL_DISP}) ==="
-    XDG_RUNTIME_DIR="${RT_DIR}" WAYLAND_DISPLAY="${WL_DISP}" wlr-randr 2>&1 || true
-    if [ -n "${SHOT_PATH}" ] && command -v grim >/dev/null 2>&1; then
-        XDG_RUNTIME_DIR="${RT_DIR}" WAYLAND_DISPLAY="${WL_DISP}" grim "${SHOT_PATH}" \
-            && ls -lh "${SHOT_PATH}"
+WL_DISP=""
+WL_USE_SUDO=0
+WL_UNREADABLE=0
+if [ -d "${RT_DIR}" ] && [ ! -r "${RT_DIR}" ]; then
+    if [ -z "${P3S_RUN_USER_DIR:-}" ] && command -v sudo >/dev/null 2>&1 \
+       && WL_LIST=$(sudo -n ls -1 "${RT_DIR}" 2>/dev/null); then
+        WL_DISP=$(printf '%s\n' "${WL_LIST}" | grep '^wayland-' | grep -v '\.lock$' | head -n1 || true)
+        WL_USE_SUDO=1
+    else
+        WL_UNREADABLE=1
     fi
+else
+    WL_SOCK=$(find "${RT_DIR}" -maxdepth 1 -name 'wayland-*' ! -name '*.lock' -print 2>/dev/null | head -n1 || true)
+    [ -n "${WL_SOCK}" ] && WL_DISP=$(basename "${WL_SOCK}")
+fi
+
+if [ -n "${WL_DISP}" ]; then
+    run_wayland_probe "${WL_USE_SUDO}" "${WL_DISP}"
+elif [ "${WL_UNREADABLE}" = "1" ]; then
+    echo "=== wayland socket ==="
+    echo "wayland socket: ${RT_DIR} not readable (permission denied)"
 else
     echo "=== wayland socket ==="
     echo "none under ${RT_DIR}"
