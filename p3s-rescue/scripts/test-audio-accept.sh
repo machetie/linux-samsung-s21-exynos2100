@@ -89,7 +89,7 @@ if [ "${1:-}" = "-u" ]; then echo "1000"; else /usr/bin/id "$@"; fi
 EOF
 	cat > "${bin}/sleep" <<'EOF'
 #!/bin/bash
-exit 0
+exec /bin/sleep "$@"
 EOF
 	cat > "${bin}/systemctl" <<'EOF'
 #!/bin/bash
