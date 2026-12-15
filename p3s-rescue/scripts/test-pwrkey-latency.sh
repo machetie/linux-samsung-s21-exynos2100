@@ -21,7 +21,7 @@ fi
 chmod +x "${SCRIPT}"
 bash -n "${SCRIPT}"
 if command -v shellcheck >/dev/null 2>&1; then
-	shellcheck "${SCRIPT}"
+	shellcheck -x -P "${SCRIPT_DIR}" "${SCRIPT}"
 fi
 
 TMPDIR_HOST=$(mktemp -d /tmp/p3s-pwrkey-latency-test.XXXXXX)

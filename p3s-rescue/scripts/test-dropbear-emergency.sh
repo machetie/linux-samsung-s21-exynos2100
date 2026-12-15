@@ -17,6 +17,8 @@ set -eu
 PATH="/usr/sbin:/sbin:${PATH}"
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=p3s-data-root.sh
+. "${SCRIPT_DIR}/p3s-data-root.sh"
 BUILD_ROOTFS="${P3S_BUILD_ROOTFS:-${SCRIPT_DIR}/build-rootfs.sh}"
 VERIFY_ROOTFS="${P3S_VERIFY_ROOTFS:-${SCRIPT_DIR}/verify-rootfs.sh}"
 
@@ -76,7 +78,7 @@ find_dropbearkey() {
         printf '%s\n' "${P3S_DROPBEARKEY}"
         return 0
     fi
-    for sd in /var/tmp/p3s/build-out /home/user/phone-second-life-data/mb011/build /home/gregor/phone-second-life-data/mb011/build /tmp/p3s-*; do
+    for sd in /var/tmp/p3s/build-out "$(p3s_mb011_path "build")" /tmp/p3s-*; do
         [ -d "${sd}" ] || continue
         if [ -x "${sd}/work/root/usr/bin/dropbearkey" ]; then
             printf '%s\n' "${sd}/work/root/usr/bin/dropbearkey"

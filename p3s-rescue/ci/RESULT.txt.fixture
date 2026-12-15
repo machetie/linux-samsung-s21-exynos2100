@@ -1,0 +1,18 @@
+# Synthetic minimal fixture for CI execution of test-docs-consistency.sh (#167).
+# Contains zero serials, IPs, MACs, SSIDs, hostnames, or credentials.
+[RTC_143] ts=2026-12-12T00:00:00Z verdict=PASS commit=750708c87
+[V96_TSL2510_LUX_146] ts=2026-12-13T00:00:00Z verdict=PASS_FIXED commit=a2294fcd2
+[GPU_UI_RENDER] ts=2026-12-13T00:00:00Z verdict=PASS_GLES2 issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/147
+[DSIM_FIFO_151] ts=2026-12-13T00:00:00Z verdict=PASS commit=3f3b70dc6
+[ROOTFS_IMAGE] ts=2026-12-14T17:11:26Z verdict=PASS issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/155 verify_rootfs="53 passed, 0 failed"
+[ROOTFS_GPU_INIT] ts=2026-12-14T17:45:06Z verdict=PASS commit=a819d87c7 verify_rootfs="54 passed, 0 failed"
+[ROOTFS_DOCS_TEST] ts=2026-12-14T17:54:03Z verdict=PASS commit=b59d887f7 post_fix_main="rc=0; 4 passed, 0 failed"
+[VERIFY_SYMLINK_FIX] ts=2026-12-14T18:56:10Z verdict=PASS verify=409/0 verify_rootfs=55/0 commit=20d4bf764
+[GPU_ACCEPT_SKIP_159] ts=2026-12-14T19:57:18Z verdict=PASS commit=5dac99b20 issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/159
+[DECK70_KEEL30_RUDDER33_DEPLOY] ts=2026-12-14T20:28:40Z verdict=PASS package="deck=0.59.0-1omnipha17,keel=0.59.0-1omnipha11,rudder=0.59.0-1omnipha13"
+[PHOSH_CHECK_160] ts=2026-12-14T21:29:01Z verdict=PASS commit=6489213ae
+[DROPBEAR_HOSTKEY_162] ts=2026-12-14T22:00:34Z verdict=PASS commit=db087c287 verify_rootfs=58/0
+[DRIFT_GUARD_163] ts=2026-12-14T22:32:15Z verdict=PASS commit=9d7766ba4
+[ROOTFS_REBUILD_164] ts=2026-12-14T22:57:15Z verdict=PASS commit=fb4778c6f rootfs_main=9d7766ba4 verify_rootfs=58/0
+[LOCALE_165] ts=2026-12-14T23:22:34Z verdict=PASS commit=f76260766 docs_commit=985a31bbc verify_rootfs=59/0
+[CI_HOST_TESTS_167] ts=2026-12-15T00:53:00Z verdict=PASS issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/167 class_a=40 class_b=1 class_c=5

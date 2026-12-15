@@ -1,0 +1,114 @@
+name: Host Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install minimal host tools for rootfs tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils-aarch64-linux-gnu dropbear-bin e2fsprogs lz4
+
+      - name: Run Class-(a) standalone host tests
+        run: |
+          set -euo pipefail
+          CI_HOME=$(mktemp -d)
+          trap 'rm -rf "${CI_HOME}"' EXIT
+
+          CLASS_A_TESTS=(
+            test-abox-el2-log.sh
+            test-abox-probe.sh
+            test-acceptance.sh
+            test-acpm-audio-status.sh
+            test-amp-status.sh
+            test-apps-setup.sh
+            test-audio-accept.sh
+            test-blank-cycles.sh
+            test-blank-diag.sh
+            test-bt-audio-status.sh
+            test-build-omnipha-debs.sh
+            test-calliope-spike-gate.sh
+            test-calliope-spike.sh
+            test-data-root.sh
+            test-deploy-omnipha-debs.sh
+            test-deploy-omnipha.sh
+            test-dropbear-emergency.sh
+            test-exynos-acpm-tmu.sh
+            test-exynos-dsim-bl.sh
+            test-gpu-accept.sh
+            test-gpu-init.sh
+            test-harx-inspect.sh
+            test-make-guard.sh
+            test-omnipha-accept.sh
+            test-oot-module-build.sh
+            test-p3s-omnipha-sync.sh
+            test-panel-accept.sh
+            test-pcie-init.sh
+            test-phosh-check.sh
+            test-pwrkey-latency.sh
+            test-rootfs-drift.sh
+            test-rootfs-systemd-units.sh
+            test-s2mps23-rtc.sh
+            test-simpledrm-panel.sh
+            test-touch-accept.sh
+            test-touch-selftest.sh
+            test-usb-audio-status.sh
+            test-verify-sound-guard.sh
+            test-wlan-accept.sh
+            test-wlan-try.sh
+          )
+
+          PASS=0
+          for t in "${CLASS_A_TESTS[@]}"; do
+            echo "=== Running ${t} ==="
+            env -u SUDO_USER HOME="${CI_HOME}" \
+              P3S_DATA_ROOT=/nonexistent \
+              P3S_RESULT_FILE=/nonexistent \
+              P3S_OUTDIR=/nonexistent \
+              bash "p3s-rescue/scripts/${t}"
+            PASS=$((PASS + 1))
+          done
+          echo "CLASS_A_SUMMARY: ${PASS}/${#CLASS_A_TESTS[@]} passed"
+
+      - name: Run Class-(b) docs consistency test against synthetic RESULT.txt fixture
+        run: |
+          set -euo pipefail
+          MAIN_REF="origin/main"
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+            MAIN_REF="HEAD"
+          fi
+          bash p3s-rescue/scripts/test-docs-consistency.sh \
+            --result p3s-rescue/ci/RESULT.txt.fixture \
+            --main-ref "${MAIN_REF}"
+
+      - name: Report Class-(c) tests skipped in CI
+        run: |
+          cat <<'EOF'
+          SKIPPED_IN_CI (Class-(c): requires live device, kernel build OUTDIR, host chroot/fixtures, or $HOME/github_repos checkout):
+            - test-ufs-rw.sh (live device SSH + explicit --confirm / UFS safety)
+            - test-packaged-bootimg.sh (built OUTDIR boot.img, avbtool, unpack_bootimg)
+            - test-packaged-bootimg-self.sh (read-only packaged boot.img fixtures under P3S_DATA_ROOT)
+            - test-omnipha-headless-e2e.sh (staged Omnipha .debs + arm64 chroot under P3S_DATA_ROOT)
+            - test-omnipha-sync-timer.sh (systemd-analyze verify expects $HOME/github_repos/... unit path)
+          EOF
