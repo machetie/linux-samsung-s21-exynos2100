@@ -89,6 +89,7 @@ jobs:
             test-rootfs-systemd-units.sh
             test-s2mps23-rtc.sh
             test-simpledrm-panel.sh
+            test-thermal-cooling.sh
             test-touch-accept.sh
             test-touch-selftest.sh
             test-usb-audio-status.sh

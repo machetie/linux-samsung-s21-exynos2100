@@ -322,8 +322,9 @@ static const struct samsung_mux_clock top_mux_clks[] __initconst = {
 	    CLK_CON_MUX_MUX_CLKCMU_G3D_BUS, 0, 3),
 	MUX(CLK_MOUT_CMU_G3D_SWITCH, "mout_cmu_g3d_switch", mout_cmu_g3d_p,
 	    CLK_CON_MUX_MUX_CLKCMU_G3D_SWITCH, 0, 3),
-	MUX(CLK_MOUT_CMU_G3D_SHADER, "mout_cmu_g3d_shader",
-	    mout_cmu_g3d_shader_p, CLK_CON_MUX_CLKCMU_G3D_SHADER, 0, 1),
+	nMUX_F(CLK_MOUT_CMU_G3D_SHADER, "mout_cmu_g3d_shader",
+	       mout_cmu_g3d_shader_p, CLK_CON_MUX_CLKCMU_G3D_SHADER, 0, 1,
+	       CLK_SET_RATE_PARENT, 0),
 	MUX(CLK_MOUT_CMU_AUD_CPU, "mout_cmu_aud_cpu", mout_cmu_aud_cpu_p,
 	    CLK_CON_MUX_MUX_CLKCMU_AUD_CPU, 0, 3),
 	MUX(CLK_MOUT_CMU_AUD_BUS, "mout_cmu_aud_bus", mout_cmu_aud_bus_p,
@@ -1185,11 +1186,13 @@ PNAME(mout_g3d_embedded_busd_user_p) = { "oscclk", "dout_g3d_busd" };
 PNAME(mout_g3d_bus_p) = { "mout_g3d_shader_str", "mout_g3d_bus_user" };
 
 static const struct samsung_mux_clock g3d_mux_clks[] __initconst = {
-	MUX(CLK_MOUT_G3D_EMBEDDED_SHADER_USER, "mout_embedded_g3d_shader_user",
-	    mout_g3d_embedded_shader_user_p,
-	    PLL_CON0_MUX_CLKCMU_EMBEDDED_G3D_SHADER_USER, 4, 1),
-	MUX(CLK_MOUT_G3D_SHADER_USER, "mout_g3d_shader_user",
-	    mout_g3d_shader_user_p, PLL_CON0_MUX_CLKCMU_G3D_SHADER_USER, 4, 1),
+	MUX_F(CLK_MOUT_G3D_EMBEDDED_SHADER_USER, "mout_embedded_g3d_shader_user",
+	      mout_g3d_embedded_shader_user_p,
+	      PLL_CON0_MUX_CLKCMU_EMBEDDED_G3D_SHADER_USER, 4, 1,
+	      CLK_SET_RATE_PARENT, 0),
+	MUX_F(CLK_MOUT_G3D_SHADER_USER, "mout_g3d_shader_user",
+	      mout_g3d_shader_user_p, PLL_CON0_MUX_CLKCMU_G3D_SHADER_USER,
+	      4, 1, CLK_SET_RATE_PARENT, 0),
 	MUX(CLK_MOUT_G3D_BUS_USER, "mout_g3d_bus_user",
 	    mout_g3d_bus_user_p, PLL_CON0_MUX_CLKCMU_G3D_BUS_USER, 4, 1),
 	MUX(CLK_MOUT_G3D_EMBEDDED_BUSD_USER, "mout_embedded_g3d_busd_user",
@@ -1202,9 +1205,9 @@ static const struct samsung_mux_clock g3d_mux_clks[] __initconst = {
 /* Stretcher/CLKDIVSTEP hardware ratios are fixed 1:1 in software; ADD_CH is /12. */
 static const struct samsung_fixed_factor_clock g3d_fixed_factor_clks[] __initconst = {
 	FFACTOR(CLK_MOUT_G3D_SHADER_STR, "mout_g3d_shader_str",
-		"mout_g3d_shader_user", 1, 1, 0),
+		"mout_g3d_shader_user", 1, 1, CLK_SET_RATE_PARENT),
 	FFACTOR(CLK_DOUT_G3D_SHADER, "dout_g3d_shader",
-		"mout_g3d_shader_str", 1, 1, 0),
+		"mout_g3d_shader_str", 1, 1, CLK_SET_RATE_PARENT),
 	FFACTOR(CLK_DOUT_G3D_BUSD, "dout_g3d_busd",
 		"mout_g3d_bus", 1, 1, 0),
 	FFACTOR(CLK_DOUT_G3D_ADD_CH_CLK, "dout_g3d_add_ch_clk",

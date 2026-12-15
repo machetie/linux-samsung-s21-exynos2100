@@ -154,6 +154,35 @@
 		clock-output-names = "apm_mbox_pclk";
 	};
 
+	/*
+	 * G3D shader OPPs at the fixed boot rail (800 mV): 130 MHz from PLL_G3D
+	 * and glitch-free integer dividers of SHARED4_PLL (663 MHz) via
+	 * dout_cmu_g3d_switch (/6, /7, /8).
+	 */
+	gpu_opp_table: opp-table-gpu {
+		compatible = "operating-points-v2";
+
+		opp-82875000 {
+			opp-hz = /bits/ 64 <82875000>;
+			opp-microvolt = <800000>;
+		};
+
+		opp-94714286 {
+			opp-hz = /bits/ 64 <94714286>;
+			opp-microvolt = <800000>;
+		};
+
+		opp-110500000 {
+			opp-hz = /bits/ 64 <110500000>;
+			opp-microvolt = <800000>;
+		};
+
+		opp-130000000 {
+			opp-hz = /bits/ 64 <130000000>;
+			opp-microvolt = <800000>;
+		};
+	};
+
 	firmware {
 		acpm_ipc: power-management {
 			compatible = "samsung,exynos2100-acpm-ipc";
@@ -1386,7 +1415,9 @@
 				 <&cmu_g3d CLK_GOUT_G3D_GPU_CLK>,
 				 <&cmu_g3d CLK_GOUT_G3D_GPU_CLK_COREGROUP>;
 			clock-names = "gpu", "bus", "bus_ace";
+			operating-points-v2 = <&gpu_opp_table>;
 			power-domains = <&pd_embedded_g3d>;
+			#cooling-cells = <2>;
 			/* vendor: system-coherency = <0> (ACE-Lite) */
 			dma-coherent;
 			status = "disabled";
