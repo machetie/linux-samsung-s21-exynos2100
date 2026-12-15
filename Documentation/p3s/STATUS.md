@@ -13,7 +13,7 @@
 
 ✅ works · 🟡 partial or opt-in · ⚪ not measured · 🔴 not working
 
-Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build v99 (`c5ee11e95`), docs re-measured on `main` at `1ec162b51` (older than `main` HEAD; host-test/docs only since, 2026-12-15). Results do not transfer to other units or models.
+Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build v99 (`c5ee11e95`), docs re-measured on `main` at `4066b09e5` (older than `main` HEAD; host-test/docs only since, 2026-12-15). Results do not transfer to other units or models.
 
 ## 🧱 Core
 
@@ -56,7 +56,7 @@ Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel
 |---|---|---|---|
 | 🔴 | Speakers, microphone | No sound card; audio DSP clock path blocked in bootloader firmware | |
 | 🟡 | Bluetooth and USB audio | Stacks present | No sink or DAC tested |
-| ⚪ | Front camera | Not measured; `MEDIA_SUPPORT` unset, no `/dev/video*`, DT has only `camera_rmem` carveouts | |
+| ⚪ | Front camera | Not measured; `S5KGH1` / `SAK3J1` (`exynos-is-cis-*`) & CSI/ISP have no mainline 7.3 binding (`MEDIA_SUPPORT` unset, only `camera_rmem` carveouts) | #199 |
 | ⚪ | Rear cameras | Not measured; `MEDIA_SUPPORT` unset, no `/dev/video*`, DT has no CSI/ISP or sensor nodes | |
 
 ## 🔗 Evidence

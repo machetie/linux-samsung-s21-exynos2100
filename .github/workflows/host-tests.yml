@@ -66,6 +66,7 @@ jobs:
             test-build-omnipha-debs.sh
             test-calliope-spike-gate.sh
             test-calliope-spike.sh
+            test-camera-audit.sh
             test-ci-coverage.sh
             test-data-root.sh
             test-deploy-omnipha-debs.sh

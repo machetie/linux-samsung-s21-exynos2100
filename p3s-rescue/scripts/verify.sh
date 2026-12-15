@@ -1608,6 +1608,17 @@ else
 	bad "test-gps-nfc-audit.sh missing, not executable, or invalid syntax"
 fi
 
+section "Front camera audit (#199)"
+if [ -x "${SCRIPT_DIR}/test-camera-audit.sh" ] && sh -n "${SCRIPT_DIR}/test-camera-audit.sh"; then
+	if "${SCRIPT_DIR}/test-camera-audit.sh" >/dev/null 2>&1; then
+		ok "test-camera-audit.sh passed (S5KGH1/SAK3J1 wiring documented; carveouts intact; no unbacked MEDIA_SUPPORT or fabricated DTS)"
+	else
+		bad "test-camera-audit.sh failed"
+	fi
+else
+	bad "test-camera-audit.sh missing, not executable, or invalid syntax"
+fi
+
 section "S6SY792 touchscreen on hsi2c@105d0000 (#12)"
 for sym in CONFIG_INPUT_TOUCHSCREEN CONFIG_TOUCHSCREEN_S6SY761 CONFIG_INPUT_UINPUT CONFIG_I2C_CHARDEV CONFIG_MFD_SEC_I2C CONFIG_REGULATOR_S2DOS05; do
 	require_cfg "${sym#CONFIG_}" y
