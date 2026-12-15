@@ -26,3 +26,4 @@
 [CAMERA_199] ts=2026-12-15T13:15:00Z verdict=PASS_DOCUMENTED_LIMIT issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/199 commit=4066b09e5 verify=429/0
 [REAR_CAMERA_201] ts=2026-12-15T14:00:00Z verdict=PASS_DOCUMENTED_LIMIT issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/201 commit=671594cff verify=430/0
 [CPUFREQ_203] ts=2026-12-15T14:50:00Z verdict=PASS_DOCUMENTED_LIMIT issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/203 commit=158c3e8c1 verify=431/0
+[DISPLAY_DPU_205] ts=2026-12-15T17:16:00Z verdict=PASS_DOCUMENTED_LIMIT issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/205 commit=6de4d0fc6 verify=432/0

@@ -1630,6 +1630,17 @@ else
 	bad "test-camera-audit.sh missing, not executable, or invalid syntax"
 fi
 
+section "Display DPU / s6e3had audit (#205)"
+if [ -x "${SCRIPT_DIR}/test-display-audit.sh" ] && sh -n "${SCRIPT_DIR}/test-display-audit.sh"; then
+	if "${SCRIPT_DIR}/test-display-audit.sh" >/dev/null 2>&1; then
+		ok "test-display-audit.sh passed (simpledrm handoff + s6e3had_ddi limit documented; no unbacked DRM_EXYNOS or fabricated DPU/DSIM nodes)"
+	else
+		bad "test-display-audit.sh failed"
+	fi
+else
+	bad "test-display-audit.sh missing, not executable, or invalid syntax"
+fi
+
 section "CPUFreq / CPU cooling audit (#203)"
 if [ -x "${SCRIPT_DIR}/test-cpufreq-audit.sh" ] && sh -n "${SCRIPT_DIR}/test-cpufreq-audit.sh"; then
 	if "${SCRIPT_DIR}/test-cpufreq-audit.sh" >/dev/null 2>&1; then
