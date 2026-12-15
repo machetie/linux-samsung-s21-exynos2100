@@ -3,7 +3,8 @@
 #
 # Host-side regression test catching stale pinned SHAs, stale verify/verify-rootfs
 # counters, stale deck/keel/rudder package versions (vs /var/tmp/p3s/RESULT.txt),
-# and invalid issue references in p3s docs.
+# invalid issue references, and closed-issue RESULT.txt PASS entries missing from
+# docs/p3s-acceptance-matrix.md.
 #
 # Usage:
 #   p3s-rescue/scripts/test-docs-consistency.sh [--repo DIR] [--result FILE] [--main-ref REF]
@@ -473,6 +474,97 @@ else:
 
     if pkg_checked == 0:
         bad("no current deck/keel/rudder package versions extracted from doc files")
+
+# ---------------------------------------------------------------------------
+# 5. Check every closed repo issue that has a [TAG] PASS entry in RESULT.txt
+#    has a summary row in docs/p3s-acceptance-matrix.md.
+#
+#    Skip rules (documented):
+#    - Non-PASS entries (FAIL/BLOCKED) are skipped.
+#    - External-repo / meta tags (SKILLS*, DECK*, KEEL*, RUDDER*, OMNIPHA_DEPLOY*,
+#      STATUS_*, DOCS_*, STACK_SOAK_*, POSTBOOT_*, POSTDEPLOY_*, GPU_STAGE_*,
+#      ACCEPTANCE_MATRIX_*, MATRIX_ROWS_*, VERIFY_SYMLINK_*, FULL_VERIFY) are
+#      skipped unless they name an explicit linux-samsung-s21-exynos2100 issue URL
+#      (for feature/fix work; MATRIX_ROWS_* is skipped as matrix maintenance).
+#    - Non-issue numeric suffixes (YYYYMMDD dates or HHMM timestamps >= 1000)
+#      and pre-#151 historical issues covered outside standalone matrix rows
+#      (#139 in #129, #140 in #146, #142/#144 in status-details, #149 OOT guard)
+#      are skipped with an explicit SKIP line.
+# ---------------------------------------------------------------------------
+matrix_row_issues = set()
+with open(matrix_path, "r", encoding="utf-8") as fh:
+    for line in fh:
+        if line.startswith("| **#"):
+            col0 = line.split("|")[1]
+            for m in re.finditer(r'#([0-9]+)\b', col0):
+                matrix_row_issues.add(int(m.group(1)))
+
+NON_ISSUE_TAG_PREFIXES = (
+    "SKILLS", "DECK", "KEEL", "RUDDER", "OMNIPHA_DEPLOY",
+    "STATUS_", "DOCS_", "STACK_SOAK_", "POSTBOOT_", "POSTDEPLOY_",
+    "ACCEPTANCE_MATRIX_", "MATRIX_ROWS_", "VERIFY_SYMLINK_", "FULL_VERIFY",
+    "GPU_STAGE_", "V91_", "V92_", "V95_", "UI_GPU_SOAK_", "MAKE_GUARD_",
+    "WAKE_REGRESS_",
+)
+PRE_MATRIX_CONSOLIDATED_ISSUES = {139, 140, 142, 144, 149}
+
+closed_pass_issues = set()
+skipped_non_issue_tags = set()
+for rline in result_lines:
+    tm = re.match(r'^\[([A-Z0-9_]+)\]\s+(.*)$', rline)
+    if not tm:
+        continue
+    tag, rest = tm.group(1), tm.group(2)
+    if not re.search(r'\bverdict=PASS(?:_[A-Z0-9_]+)?\b', rest):
+        continue
+    if tag.startswith("MATRIX_ROWS_") or tag.startswith("ACCEPTANCE_MATRIX_") or tag == "FULL_VERIFY":
+        skipped_non_issue_tags.add(tag)
+        continue
+
+    url_issues = {int(x) for x in re.findall(r'omnipha/linux-samsung-s21-exynos2100/issues/([0-9]+)', rest)}
+    for n in url_issues:
+        if n not in PRE_MATRIX_CONSOLIDATED_ISSUES:
+            closed_pass_issues.add(n)
+
+    if any(tag.startswith(pfx) for pfx in NON_ISSUE_TAG_PREFIXES):
+        if not url_issues:
+            skipped_non_issue_tags.add(tag)
+        continue
+
+    suffix_nums = [int(x) for x in re.findall(r'(?:^|_)([0-9]+)(?=_DEPLOY$|$)', tag)]
+    if not suffix_nums and not url_issues:
+        skipped_non_issue_tags.add(tag)
+        continue
+    for n in suffix_nums:
+        if n >= 1000:
+            skipped_non_issue_tags.add(tag)
+            continue
+        if n in PRE_MATRIX_CONSOLIDATED_ISSUES:
+            continue
+        if re.search(rf'(?<![0-9A-Za-z])#{n}(?![0-9A-Za-z])', git_log_text):
+            closed_pass_issues.add(n)
+
+for tag in sorted(skipped_non_issue_tags):
+    skip(f"RESULT.txt [{tag}] skipped (not a closed-issue acceptance tag)")
+
+for n in sorted(PRE_MATRIX_CONSOLIDATED_ISSUES):
+    if n not in matrix_row_issues:
+        skip(f"RESULT.txt issue #{n} skipped (pre-#151 legacy/consolidated row)")
+
+if not closed_pass_issues:
+    bad("no closed-issue RESULT.txt PASS entries extracted for acceptance matrix coverage check")
+else:
+    missing_matrix_rows = sorted(n for n in closed_pass_issues if n not in matrix_row_issues)
+    if missing_matrix_rows:
+        bad(
+            "docs/p3s-acceptance-matrix.md missing row(s) for closed-issue RESULT.txt PASS entries: "
+            + ", ".join(f"#{n}" for n in missing_matrix_rows)
+        )
+    else:
+        ok(
+            f"all {len(closed_pass_issues)} closed-issue RESULT.txt PASS entries have rows in "
+            f"docs/p3s-acceptance-matrix.md ({', '.join(f'#{n}' for n in sorted(closed_pass_issues))})"
+        )
 
 print(f"Summary: {passes} passed, {fails} failed, {skips} skipped")
 sys.exit(1 if fails > 0 else 0)
