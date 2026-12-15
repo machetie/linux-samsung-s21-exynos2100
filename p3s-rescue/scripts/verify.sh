@@ -2499,6 +2499,16 @@ if [ -r "${P3S_RESULT_FILE:-/var/tmp/p3s/RESULT.txt}" ]; then
 		bad "test-docs-consistency.sh failed"
 	fi
 fi
+if [ -x "${SCRIPT_DIR}/test-ci-coverage.sh" ] && sh -n "${SCRIPT_DIR}/test-ci-coverage.sh"; then
+	ok "test-ci-coverage.sh executable and valid POSIX shell syntax"
+	if "${SCRIPT_DIR}/test-ci-coverage.sh" >/dev/null 2>&1; then
+		ok "test-ci-coverage.sh passed (every p3s-rescue/scripts/test-*.sh classified in CI)"
+	else
+		bad "test-ci-coverage.sh failed"
+	fi
+else
+	bad "test-ci-coverage.sh missing, not executable, or invalid syntax"
+fi
 
 section "packaged boot.img (if present)"
 BOOTIMG="${OUTDIR}/boot.img"

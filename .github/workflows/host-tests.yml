@@ -30,6 +30,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             binutils-aarch64-linux-gnu dropbear-bin e2fsprogs lz4
 
+      - name: Check CI test script coverage
+        run: sh p3s-rescue/scripts/test-ci-coverage.sh
+
       - name: Run Class-(a) standalone host tests
         run: |
           set -euo pipefail
@@ -50,6 +53,7 @@ jobs:
             test-build-omnipha-debs.sh
             test-calliope-spike-gate.sh
             test-calliope-spike.sh
+            test-ci-coverage.sh
             test-data-root.sh
             test-deploy-omnipha-debs.sh
             test-deploy-omnipha.sh
