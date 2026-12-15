@@ -28,7 +28,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            binutils-aarch64-linux-gnu dropbear-bin e2fsprogs lz4 shellcheck
+            binutils-aarch64-linux-gnu dropbear-bin e2fsprogs lz4 python3-yaml shellcheck
 
       - name: Check CI test script coverage
         run: sh p3s-rescue/scripts/test-ci-coverage.sh
@@ -94,6 +94,7 @@ jobs:
             test-verify-sound-guard.sh
             test-wlan-accept.sh
             test-wlan-try.sh
+            test-workflow-lint.sh
           )
 
           PASS=0

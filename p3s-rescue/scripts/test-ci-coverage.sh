@@ -81,6 +81,54 @@ if not os.path.isdir(scripts_dir):
 with open(workflow_file, "r", encoding="utf-8", errors="replace") as fh:
     wf_text = fh.read()
 
+try:
+    import yaml
+except ImportError as exc:
+    bad(f"python3-yaml (PyYAML) unavailable; cannot validate YAML in {workflow_file}: {exc}")
+    print("COVERAGE: disk=0 class_a=0 class_b=0 class_c=0 unclassified=unknown")
+    print(f"Summary: {passes} passed, {fails} failed, {skips} skipped")
+    sys.exit(1)
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    pass
+
+
+def _construct_mapping_no_dup(loader, node, deep=False):
+    seen = set()
+    for key_node, _ in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in seen:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                f"found duplicate key {key!r}",
+                key_node.start_mark,
+            )
+        seen.add(key)
+    return yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
+
+
+_UniqueKeyLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_mapping_no_dup,
+)
+
+try:
+    wf_doc = yaml.load(wf_text, Loader=_UniqueKeyLoader)
+except yaml.YAMLError as exc:
+    bad(f"invalid YAML in workflow file {workflow_file}: {exc}")
+    print("COVERAGE: disk=0 class_a=0 class_b=0 class_c=0 unclassified=unknown")
+    print(f"Summary: {passes} passed, {fails} failed, {skips} skipped")
+    sys.exit(1)
+
+if not isinstance(wf_doc, dict) or ("on" not in wf_doc and True not in wf_doc):
+    bad(f"invalid workflow structure in {workflow_file}: missing top-level mapping or 'on' trigger")
+elif not isinstance(wf_doc.get("jobs"), dict) or not wf_doc["jobs"]:
+    bad(f"invalid workflow structure in {workflow_file}: missing or empty 'jobs' mapping")
+else:
+    ok(f"valid YAML workflow: {workflow_file}")
+
 TEST_NAME_RE = re.compile(r'\b(test-[A-Za-z0-9_.-]+\.sh)\b')
 
 # 1. Parse Class-(a) CLASS_A_TESTS=( ... )
