@@ -868,7 +868,7 @@
 			cooling-maps {
 				map0 {
 					trip = <&gpu_passive_0>;
-					cooling-device = <&missing_cooling_dev 0 2>;
+					cooling-device = <&gpu 0 2>;
 				};
 
 				map1 {
