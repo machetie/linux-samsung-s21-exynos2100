@@ -1641,6 +1641,17 @@ else
 	bad "test-usb-role-audit.sh missing, not executable, or invalid syntax"
 fi
 
+section "BT A2DP and USB audio output-path limit audit (#219)"
+if [ -x "${SCRIPT_DIR}/test-audio-sink-audit.sh" ] && sh -n "${SCRIPT_DIR}/test-audio-sink-audit.sh"; then
+	if "${SCRIPT_DIR}/test-audio-sink-audit.sh" >/dev/null 2>&1; then
+		ok "test-audio-sink-audit.sh passed (SND_USB_AUDIO=y; auto_null dummy-only documented; #219 open cell intact)"
+	else
+		bad "test-audio-sink-audit.sh failed"
+	fi
+else
+	bad "test-audio-sink-audit.sh missing, not executable, or invalid syntax"
+fi
+
 section "Bluetooth pairing and A2DP gap audit (#215)"
 if [ -x "${SCRIPT_DIR}/test-bt-pairing-audit.sh" ] && sh -n "${SCRIPT_DIR}/test-bt-pairing-audit.sh"; then
 	if "${SCRIPT_DIR}/test-bt-pairing-audit.sh" >/dev/null 2>&1; then
