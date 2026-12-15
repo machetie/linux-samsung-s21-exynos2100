@@ -1554,6 +1554,15 @@ if "${SCRIPT_DIR}/test-wlan-try.sh" >/dev/null 2>&1; then
 else
 	bad "test-wlan-try.sh failed"
 fi
+if [ -x "${SCRIPT_DIR}/test-wlan-regdom.sh" ] && sh -n "${SCRIPT_DIR}/test-wlan-regdom.sh"; then
+	if "${SCRIPT_DIR}/test-wlan-regdom.sh" >/dev/null 2>&1; then
+		ok "test-wlan-regdom.sh passed (cfg80211 regdb reload + brcmfmac custom 99 limitation #186)"
+	else
+		bad "test-wlan-regdom.sh failed"
+	fi
+else
+	bad "test-wlan-regdom.sh missing, not executable, or invalid syntax"
+fi
 
 section "S6SY792 touchscreen on hsi2c@105d0000 (#12)"
 for sym in CONFIG_INPUT_TOUCHSCREEN CONFIG_TOUCHSCREEN_S6SY761 CONFIG_INPUT_UINPUT CONFIG_I2C_CHARDEV CONFIG_MFD_SEC_I2C CONFIG_REGULATOR_S2DOS05; do

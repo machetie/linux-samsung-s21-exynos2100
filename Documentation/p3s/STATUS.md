@@ -13,7 +13,7 @@
 
 ✅ works · 🟡 partial or opt-in · ⚪ not measured · 🔴 not working
 
-Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build v99 (`c5ee11e95`), docs re-measured on `main` at `c5ee11e95` (older than `main` HEAD; docs-only since, 2026-12-15). Results do not transfer to other units or models.
+Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build v99 (`c5ee11e95`), docs re-measured on `main` at `e6363194f` (older than `main` HEAD; host-test/docs only since, 2026-12-15). Results do not transfer to other units or models.
 
 ## 🧱 Core
 
@@ -45,7 +45,7 @@ Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel
 
 | | Area | State | Open |
 |---|---|---|---|
-| ✅ | Wi-Fi | BCM4389, WPA2, DHCP, SSH, reconnect across warm boots | Firmware not shipped |
+| ✅ | Wi-Fi | BCM4389, WPA2, DHCP, SSH, reconnect; DE DFS-ETSI active (`phy#0` displays `99`) | Firmware not shipped |
 | ✅ | Bluetooth | `hci0` up in 2.6 s, BT 5.2, finds 46 devices | Pairing, audio |
 | ⚪ | Modem | Not measured; `WWAN` unset, `mmcli -L` finds no modems, DT has only `cp_rmem` carveouts | |
 | ⚪ | GPS, NFC | Not measured (`NFC` unset, no GNSS node) | |

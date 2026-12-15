@@ -18,3 +18,4 @@
 [CI_HOST_TESTS_167] ts=2026-12-15T00:53:00Z verdict=PASS issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/167 class_a=40 class_b=1 class_c=5
 [CI_COVERAGE_GUARD_169] ts=2026-12-15T01:25:00Z verdict=PASS issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/169 disk=47 class_a=41 class_b=1 class_c=5 verify=416/0
 [THERMAL_180_POSTFLASH] ts=2026-12-15T08:02:15Z verdict=PASS issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/180 commit=c5ee11e95 verify=423/0
+[WLAN_REGDOM_186] ts=2026-12-15T09:00:00Z verdict=PASS issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/186 commit=e6363194f verify=424/0

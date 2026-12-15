@@ -95,6 +95,7 @@ jobs:
             test-usb-audio-status.sh
             test-verify-sound-guard.sh
             test-wlan-accept.sh
+            test-wlan-regdom.sh
             test-wlan-try.sh
             test-workflow-lint.sh
           )
