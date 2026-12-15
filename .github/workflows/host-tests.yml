@@ -73,6 +73,7 @@ jobs:
             test-dropbear-emergency.sh
             test-exynos-acpm-tmu.sh
             test-exynos-dsim-bl.sh
+            test-fingerprint-audit.sh
             test-gpu-accept.sh
             test-gpu-init.sh
             test-haptic-audit.sh

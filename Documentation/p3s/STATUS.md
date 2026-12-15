@@ -13,7 +13,7 @@
 
 ✅ works · 🟡 partial or opt-in · ⚪ not measured · 🔴 not working
 
-Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build v99 (`c5ee11e95`), docs re-measured on `main` at `7185f53e3` (older than `main` HEAD; host-test/docs only since, 2026-12-15). Results do not transfer to other units or models.
+Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build v99 (`c5ee11e95`), docs re-measured on `main` at `bb7974fe1` (older than `main` HEAD; host-test/docs only since, 2026-12-15). Results do not transfer to other units or models.
 
 ## 🧱 Core
 
@@ -39,7 +39,7 @@ Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel
 | ✅ | Light sensor | Rear TSL2510, 0.3 to 1974 lux | Calibration reference |
 | 🔴 | IMU, compass, barometer, proximity | Behind the BCM4773 sensor hub, needs proprietary stack | |
 | ⚪ | Vibration motor (haptic) | Not measured; stock DT uses Cirrus `cs40l25a` (`0x40`, `hsi2c_0`); no mainline driver or `EV_FF` device | `cs40l25a` driver + fw |
-| ⚪ | Fingerprint reader | Not measured; no DT node or SPI bus (`CONFIG_SPI` unset) | |
+| ⚪ | Fingerprint reader | Not measured; `qcom,qbt2000` (`QBT2608`) ultrasonic sensor on `spi@10590000` has no mainline 7.3 driver or Exynos 2100 SPI binding (`CONFIG_SPI` unset) | #192 |
 
 ## 📡 Connectivity
 

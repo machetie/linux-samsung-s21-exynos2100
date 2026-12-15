@@ -1575,6 +1575,17 @@ else
 	bad "test-haptic-audit.sh missing, not executable, or invalid syntax"
 fi
 
+section "Fingerprint reader audit (#192)"
+if [ -x "${SCRIPT_DIR}/test-fingerprint-audit.sh" ] && sh -n "${SCRIPT_DIR}/test-fingerprint-audit.sh"; then
+	if "${SCRIPT_DIR}/test-fingerprint-audit.sh" >/dev/null 2>&1; then
+		ok "test-fingerprint-audit.sh passed (qbt2000/QBT2608 wiring documented; no unbacked CONFIG_SPI or fabricated DTS)"
+	else
+		bad "test-fingerprint-audit.sh failed"
+	fi
+else
+	bad "test-fingerprint-audit.sh missing, not executable, or invalid syntax"
+fi
+
 section "S6SY792 touchscreen on hsi2c@105d0000 (#12)"
 for sym in CONFIG_INPUT_TOUCHSCREEN CONFIG_TOUCHSCREEN_S6SY761 CONFIG_INPUT_UINPUT CONFIG_I2C_CHARDEV CONFIG_MFD_SEC_I2C CONFIG_REGULATOR_S2DOS05; do
 	require_cfg "${sym#CONFIG_}" y
