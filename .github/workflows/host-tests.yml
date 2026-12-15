@@ -83,6 +83,7 @@ jobs:
             test-gps-nfc-audit.sh
             test-haptic-audit.sh
             test-harx-inspect.sh
+            test-light-calib-audit.sh
             test-make-guard.sh
             test-modem-audit.sh
             test-omnipha-accept.sh

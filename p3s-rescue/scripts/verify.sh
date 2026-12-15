@@ -1630,6 +1630,17 @@ else
 	bad "test-camera-audit.sh missing, not executable, or invalid syntax"
 fi
 
+section "Light sensor calibration limit audit (#211)"
+if [ -x "${SCRIPT_DIR}/test-light-calib-audit.sh" ] && sh -n "${SCRIPT_DIR}/test-light-calib-audit.sh"; then
+	if "${SCRIPT_DIR}/test-light-calib-audit.sh" >/dev/null 2>&1; then
+		ok "test-light-calib-audit.sh passed (TSL2510 fixed-coefficient lux limit documented; no unbacked calibscale/DT/binding promotion)"
+	else
+		bad "test-light-calib-audit.sh failed"
+	fi
+else
+	bad "test-light-calib-audit.sh missing, not executable, or invalid syntax"
+fi
+
 section "Backlight HBM documented-limit audit (#207)"
 if [ -x "${SCRIPT_DIR}/test-backlight-hbm-audit.sh" ] && sh -n "${SCRIPT_DIR}/test-backlight-hbm-audit.sh"; then
 	if "${SCRIPT_DIR}/test-backlight-hbm-audit.sh" >/dev/null 2>&1; then
