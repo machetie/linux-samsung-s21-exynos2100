@@ -13,7 +13,7 @@
 
 ✅ works · 🟡 partial or opt-in · ⚪ not measured · 🔴 not working
 
-Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build v98 (`3f3b70dc6`), docs re-measured on `main` at `f07ef6fc8` (older than `main` HEAD; docs/host-test only since, 2026-12-15). Results do not transfer to other units or models.
+Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build v98 (`3f3b70dc6`), docs re-measured on `main` at `451167951` (older than `main` HEAD; docs-only since, 2026-12-15). Results do not transfer to other units or models.
 
 ## 🧱 Core
 
