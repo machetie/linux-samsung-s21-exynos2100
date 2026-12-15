@@ -1652,6 +1652,17 @@ else
 	bad "test-audio-sink-audit.sh missing, not executable, or invalid syntax"
 fi
 
+section "Cold-boot (full power cycle) documented limit audit (#221)"
+if [ -x "${SCRIPT_DIR}/test-cold-boot-audit.sh" ] && sh -n "${SCRIPT_DIR}/test-cold-boot-audit.sh"; then
+	if "${SCRIPT_DIR}/test-cold-boot-audit.sh" >/dev/null 2>&1; then
+		ok "test-cold-boot-audit.sh passed (Boot, storage ✅ + #221 Open cell intact; no CI flash/power-cycle)"
+	else
+		bad "test-cold-boot-audit.sh failed"
+	fi
+else
+	bad "test-cold-boot-audit.sh missing, not executable, or invalid syntax"
+fi
+
 section "Bluetooth pairing and A2DP gap audit (#215)"
 if [ -x "${SCRIPT_DIR}/test-bt-pairing-audit.sh" ] && sh -n "${SCRIPT_DIR}/test-bt-pairing-audit.sh"; then
 	if "${SCRIPT_DIR}/test-bt-pairing-audit.sh" >/dev/null 2>&1; then

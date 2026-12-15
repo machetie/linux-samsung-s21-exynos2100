@@ -34,3 +34,4 @@
 [BT_PAIRING_215] ts=2026-12-15T21:17:00Z verdict=PASS_DOCUMENTED_LIMIT issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/215 commit=479c64489 verify=436/0
 [USB_ROLE_217] ts=2026-12-15T22:09:00Z verdict=PASS_MEASURED issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/217 commit=5951de837 verify=437/0
 [AUDIO_SINK_219] ts=2026-12-15T22:55:00Z verdict=PASS_DOCUMENTED_LIMIT issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/219 commit=82d252bc6 verify=438/0
+[COLD_BOOT_221] ts=2026-12-15T23:28:00Z verdict=PASS_DOCUMENTED_LIMIT issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/221 commit=67a737408 verify=439/0
