@@ -13,7 +13,7 @@
 
 ✅ works · 🟡 partial or opt-in · ⚪ not measured · 🔴 not working
 
-Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build v98 (`3f3b70dc6`), docs re-measured on `main` at `f76260766` (older than `main` HEAD; rootfs recipe updated in `db087c287`, `9d7766ba4`, `f76260766`; CI workflow, `verify.sh`, host tests, and docs updated since, 2026-12-15). Results do not transfer to other units or models.
+Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build v98 (`3f3b70dc6`), docs re-measured on `main` at `f07ef6fc8` (older than `main` HEAD; docs/host-test only since, 2026-12-15). Results do not transfer to other units or models.
 
 ## 🧱 Core
 
@@ -21,11 +21,11 @@ Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel
 |---|---|---|---|
 | ✅ | Boot, storage | Boots Debian from `userdata`; 3 warm boots, UFS read/write stress passed | Cold boot |
 | ✅ | USB, SSH | NCM and RNDIS gadget, key-only SSH | Role switch, charging behaviour |
-| ✅ | Battery, charger | Fuel gauge 100 % (Full), 4.38 V, 29.6 °C; charger online | Unplugged behaviour |
+| ✅ | Battery, charger | Fuel gauge 99 % (Full), 4.38 V, 29.6 °C; charger online | Unplugged behaviour |
 | ✅ | Power key | Wake from blank measured | |
 | ⚪ | Volume keys | `gpio-keys` (`event2`, keys 114–115, IRQ 96–97) registered, 0 IRQs; physical press not measured | |
 | 🟡 | RTC | `rtc0`, warm reboot drift 0 s and 1 s | Cold start |
-| 🟡 | Thermal | 4 SoC zones readable, 43–50 °C | Cooling trips |
+| 🟡 | Thermal | 4 SoC zones readable, 40–42 °C | Cooling trips |
 | 🔴 | Suspend | Not supported, deferred by owner | |
 
 ## 🖥️ Display and input

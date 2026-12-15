@@ -521,7 +521,8 @@ for rline in result_lines:
         skipped_non_issue_tags.add(tag)
         continue
 
-    url_issues = {int(x) for x in re.findall(r'omnipha/linux-samsung-s21-exynos2100/issues/([0-9]+)', rest)}
+    rest_for_urls = re.sub(r'\bnext_issue=\S+', '', rest)
+    url_issues = {int(x) for x in re.findall(r'omnipha/linux-samsung-s21-exynos2100/issues/([0-9]+)', rest_for_urls)}
     for n in url_issues:
         if n not in PRE_MATRIX_CONSOLIDATED_ISSUES:
             closed_pass_issues.add(n)
