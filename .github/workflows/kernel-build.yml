@@ -1,0 +1,48 @@
+name: Kernel Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kernel-build:
+    name: kernel-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install ARM64 cross-compilation dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex gcc-aarch64-linux-gnu libelf-dev libssl-dev make python3
+
+      - name: Configure p3s_rescue_defconfig
+        run: |
+          set -euo pipefail
+          aarch64-linux-gnu-gcc --version | head -n1
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- p3s_rescue_defconfig
+
+      - name: Build dtbs, vmlinux, modules, and Image
+        run: |
+          set -euo pipefail
+          jobs=$(nproc)
+          echo "Building with -j${jobs}"
+          make -j"${jobs}" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- dtbs
+          make -j"${jobs}" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- vmlinux modules
+          make -j"${jobs}" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- Image
+          ls -lh arch/arm64/boot/Image arch/arm64/boot/dts/exynos/exynos2100-p3s.dtb
