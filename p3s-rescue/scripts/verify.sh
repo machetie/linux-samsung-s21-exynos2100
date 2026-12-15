@@ -2442,6 +2442,16 @@ if grep -q "exynos_acpm_tmu_probe" "${OUTDIR}/verify-vmlinux.syms" \
 else
 	bad "vmlinux missing exynos_acpm_tmu driver symbols"
 fi
+require_cfg DEVFREQ_THERMAL y
+if [ -x "${SCRIPT_DIR}/test-thermal-cooling.sh" ] && sh -n "${SCRIPT_DIR}/test-thermal-cooling.sh"; then
+	if "${SCRIPT_DIR}/test-thermal-cooling.sh" >/dev/null 2>&1; then
+		ok "test-thermal-cooling.sh passed (G3D devfreq cooling + bounded passive trips #180)"
+	else
+		bad "test-thermal-cooling.sh failed"
+	fi
+else
+	bad "test-thermal-cooling.sh missing, not executable, or invalid syntax"
+fi
 
 section "IIO ambient light sensor (#140)"
 require_cfg IIO y
