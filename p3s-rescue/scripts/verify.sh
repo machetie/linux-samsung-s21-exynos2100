@@ -1630,6 +1630,17 @@ else
 	bad "test-camera-audit.sh missing, not executable, or invalid syntax"
 fi
 
+section "USB role switch and charging behaviour audit (#217)"
+if [ -x "${SCRIPT_DIR}/test-usb-role-audit.sh" ] && sh -n "${SCRIPT_DIR}/test-usb-role-audit.sh"; then
+	if "${SCRIPT_DIR}/test-usb-role-audit.sh" >/dev/null 2>&1; then
+		ok "test-usb-role-audit.sh passed (dwc3 otg + usb-role-switch + max77705-typec/charger guard)"
+	else
+		bad "test-usb-role-audit.sh failed"
+	fi
+else
+	bad "test-usb-role-audit.sh missing, not executable, or invalid syntax"
+fi
+
 section "Bluetooth pairing and A2DP gap audit (#215)"
 if [ -x "${SCRIPT_DIR}/test-bt-pairing-audit.sh" ] && sh -n "${SCRIPT_DIR}/test-bt-pairing-audit.sh"; then
 	if "${SCRIPT_DIR}/test-bt-pairing-audit.sh" >/dev/null 2>&1; then

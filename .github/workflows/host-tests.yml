@@ -103,6 +103,7 @@ jobs:
             test-touch-accept.sh
             test-touch-selftest.sh
             test-usb-audio-status.sh
+            test-usb-role-audit.sh
             test-verify-sound-guard.sh
             test-wlan-accept.sh
             test-wlan-fw-audit.sh
