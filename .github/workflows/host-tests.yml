@@ -75,6 +75,7 @@ jobs:
             test-exynos-dsim-bl.sh
             test-gpu-accept.sh
             test-gpu-init.sh
+            test-haptic-audit.sh
             test-harx-inspect.sh
             test-make-guard.sh
             test-omnipha-accept.sh
