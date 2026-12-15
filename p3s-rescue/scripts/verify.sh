@@ -1597,6 +1597,17 @@ else
 	bad "test-modem-audit.sh missing, not executable, or invalid syntax"
 fi
 
+section "GPS and NFC audit (#197)"
+if [ -x "${SCRIPT_DIR}/test-gps-nfc-audit.sh" ] && sh -n "${SCRIPT_DIR}/test-gps-nfc-audit.sh"; then
+	if "${SCRIPT_DIR}/test-gps-nfc-audit.sh" >/dev/null 2>&1; then
+		ok "test-gps-nfc-audit.sh passed (pn547 and BCM4773 wiring documented; no unbacked CONFIG_NFC/GNSS or fabricated DTS)"
+	else
+		bad "test-gps-nfc-audit.sh failed"
+	fi
+else
+	bad "test-gps-nfc-audit.sh missing, not executable, or invalid syntax"
+fi
+
 section "S6SY792 touchscreen on hsi2c@105d0000 (#12)"
 for sym in CONFIG_INPUT_TOUCHSCREEN CONFIG_TOUCHSCREEN_S6SY761 CONFIG_INPUT_UINPUT CONFIG_I2C_CHARDEV CONFIG_MFD_SEC_I2C CONFIG_REGULATOR_S2DOS05; do
 	require_cfg "${sym#CONFIG_}" y

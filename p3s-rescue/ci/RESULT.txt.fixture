@@ -22,3 +22,4 @@
 [HAPTIC_190] ts=2026-12-15T10:25:00Z verdict=PASS_DOCUMENTED_LIMIT issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/190 commit=7185f53e3 verify=425/0
 [FINGERPRINT_192] ts=2026-12-15T11:08:13Z verdict=PASS_DOCUMENTED_LIMIT issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/192 commit=b14bb4059 verify=426/0
 [MODEM_195] ts=2026-12-15T11:45:00Z verdict=PASS_DOCUMENTED_LIMIT issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/195 commit=5db4ea948 verify=427/0
+[GPS_NFC_197] ts=2026-12-15T12:30:00Z verdict=PASS_DOCUMENTED_LIMIT issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/197 commit=1ec162b51 verify=428/0

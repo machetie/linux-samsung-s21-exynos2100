@@ -13,7 +13,7 @@
 
 ✅ works · 🟡 partial or opt-in · ⚪ not measured · 🔴 not working
 
-Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build v99 (`c5ee11e95`), docs re-measured on `main` at `5db4ea948` (older than `main` HEAD; host-test/docs only since, 2026-12-15). Results do not transfer to other units or models.
+Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build v99 (`c5ee11e95`), docs re-measured on `main` at `1ec162b51` (older than `main` HEAD; host-test/docs only since, 2026-12-15). Results do not transfer to other units or models.
 
 ## 🧱 Core
 
@@ -48,7 +48,7 @@ Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel
 | ✅ | Wi-Fi | BCM4389, WPA2, DHCP, SSH, reconnect; DE DFS-ETSI active (`phy#0` displays `99`) | Firmware not shipped |
 | ✅ | Bluetooth | `hci0` up in 2.6 s, BT 5.2, finds 46 devices | Pairing, audio |
 | ⚪ | Modem | Not measured; Shannon `s5123ap` (`cpif`/`shmem`/`mailbox`/`dit`) has no mainline 7.3 driver (`CONFIG_WWAN` unset, only `cp_rmem` carveouts) | #195 |
-| ⚪ | GPS, NFC | Not measured (`NFC` unset, no GNSS node) | |
+| ⚪ | GPS, NFC | Not measured; `pn547@2B` (`oscclk_nfc`) lacks mainline binding/clock and GNSS sits behind `BCM4773` SSP (`CONFIG_NFC`/`CONFIG_GNSS` unset) | #197 |
 
 ## 🔊 Media
 
