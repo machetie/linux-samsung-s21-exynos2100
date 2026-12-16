@@ -36,3 +36,4 @@
 [AUDIO_SINK_219] ts=2026-12-15T22:55:00Z verdict=PASS_DOCUMENTED_LIMIT issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/219 commit=82d252bc6 verify=438/0
 [COLD_BOOT_221] ts=2026-12-15T23:28:00Z verdict=PASS_DOCUMENTED_LIMIT issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/221 commit=67a737408 verify=439/0
 [UNPLUGGED_223] ts=2026-12-15T23:58:00Z verdict=PASS_DOCUMENTED_LIMIT issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/223 commit=0cbdc3180 verify=440/0
+[DISPLAY_STATIC_225] ts=2026-12-16T09:18:00Z verdict=PASS_DOCUMENTED_LIMIT issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/225 commit=8cdb2ee87 verify=440/0

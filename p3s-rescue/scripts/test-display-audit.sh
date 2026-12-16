@@ -116,17 +116,24 @@ check_repo() {
 		bad "STATUS.md Display row missing ✅, simpledrm, Native DPU DRM limit, or #205 citation"
 	fi
 
+	if grep -qE '^\|[[:space:]]*✅[[:space:]]*\|[[:space:]]*Display[[:space:]]*\|.*#225' "$status_md"; then
+		ok "STATUS.md Display row cites #225 post-wake RGB static DPU limit"
+	else
+		bad "STATUS.md Display row missing #225 post-wake RGB static limit citation"
+	fi
+
 	panel_detail=$(grep -E '^\|[[:space:]]*Panel \(simpledrm\)[[:space:]]*\|' "$details_md" || true)
 	if [ -n "$panel_detail" ] && \
 		printf '%s\n' "$panel_detail" | grep -q '🟢' && \
 		printf '%s\n' "$panel_detail" | grep -q '#205' && \
+		printf '%s\n' "$panel_detail" | grep -q '#225' && \
 		printf '%s\n' "$panel_detail" | grep -q 'simple-framebuffer' && \
 		printf '%s\n' "$panel_detail" | grep -q 's6e3had_ddi' && \
 		printf '%s\n' "$panel_detail" | grep -q 'samsung,decon-trig' && \
 		printf '%s\n' "$panel_detail" | grep -q 'CONFIG_DRM_EXYNOS'; then
-		ok "status-details.md documents #205 simple-framebuffer handoff and native DPU/s6e3had blockers"
+		ok "status-details.md documents #205 simple-framebuffer handoff, #225 static diagnosis, and native DPU/s6e3had blockers"
 	else
-		bad "status-details.md Panel (simpledrm) row incomplete for #205"
+		bad "status-details.md Panel (simpledrm) row incomplete for #205/#225"
 	fi
 }
 
@@ -189,6 +196,16 @@ run_negative_controls() {
 		bad "negative control 4 failed: cleared Native DPU DRM limit in STATUS.md was accepted"
 	else
 		ok "negative control 4 rejected premature clearing of Native DPU DRM limit"
+	fi
+
+	# Case 5: STATUS.md drops #225 post-wake RGB static citation
+	case5="${tmp_base}/case5"
+	make_fixture_repo "$case5"
+	sed -i 's/#225/#000/g' "${case5}/Documentation/p3s/STATUS.md"
+	if "$SCRIPT_PATH" --repo "$case5" --no-self-test >/dev/null 2>&1; then
+		bad "negative control 5 failed: dropped #225 Display citation was accepted"
+	else
+		ok "negative control 5 rejected dropped #225 Display citation"
 	fi
 
 	rm -rf -- "$tmp_base"

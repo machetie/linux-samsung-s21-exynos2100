@@ -13,7 +13,7 @@
 
 ✅ works · 🟡 partial or opt-in · ⚪ not measured · 🔴 not working
 
-Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build v99 (`c5ee11e95`), docs re-measured on `main` at `0cbdc3180` (older than `main` HEAD; host-test/docs only since, 2026-12-15). Results do not transfer to other units or models.
+Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build v99 (`c5ee11e95`), docs re-measured on `main` at `8cdb2ee87` (older than `main` HEAD; host-test/docs only since, 2026-12-16). Results do not transfer to other units or models.
 
 ## 🧱 Core
 
@@ -32,7 +32,7 @@ Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel
 
 | | Area | State | Open |
 |---|---|---|---|
-| ✅ | Display | 1440×3200 @ 60 Hz (`simpledrm`), 71×158 mm; `keel` composites on Panfrost GLES2 (`renderD128`) | Native DPU DRM (no Exynos 2100 DECON/DSIM or `s6e3had` DSC binding in mainline 7.3, [#205](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/205)) |
+| ✅ | Display | 1440×3200 @ 60 Hz (`simpledrm`), 71×158 mm; `keel` composites on Panfrost GLES2 (`renderD128`) | Native DPU DRM (no Exynos 2100 DECON/DSIM or `s6e3had` DSC binding in mainline 7.3, [#205](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/205); rare post-wake full-screen RGB static unrecoverable without DPU/DSIM reinit, [#225](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/225)) |
 | ✅ | Backlight | 8..2047 over DSI, blank/wake, no yellow tint over 20 cycles | HBM (no vendor HBM gamma/ELVSS data in DTBO/shipped sources; WRCTRLD `& ~0xc0`, [#207](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/207)) |
 | ✅ | Touch | `s6sy761`, acceptance 6/6, owner confirmed | |
 | 🟡 | GPU | Mali-G78, Panfrost renders the session after an opt-in service; 30 min GL soak, 0 faults | Default on |
