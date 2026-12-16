@@ -38,7 +38,7 @@ Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel
 | 🟡 | GPU | Mali-G78, Panfrost renders the session after an opt-in service; 30 min GL soak, 0 faults | Default on |
 | ✅ | Light sensor | Rear TSL2510, 0.3 to 1974 lux | Calibration reference (fixed-coefficient `tsl2510`, no external lux reference or vendor DTBO consumer, [#211](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/211)) |
 | 🔴 | IMU, compass, barometer, proximity | Behind the BCM4773 sensor hub, needs proprietary stack | |
-| ⚪ | Vibration motor (haptic) | Not measured; stock DT uses Cirrus `cs40l25a` (`0x40`, `hsi2c_0`); no mainline driver or `EV_FF` device | `cs40l25a` driver + fw |
+| ⚪ | Vibration motor (haptic) | Not measured; stock DT uses Cirrus `cs40l25a` (`0x40`, `hsi2c_0`); no mainline driver or `EV_FF` device | `cs40l25a` driver + fw ([#232](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/232)) |
 | ⚪ | Fingerprint reader | Not measured; `qcom,qbt2000` (`QBT2608`) ultrasonic sensor on `spi@10590000` has no mainline 7.3 driver or Exynos 2100 SPI binding (`CONFIG_SPI` unset) | #192 |
 
 ## 📡 Connectivity
