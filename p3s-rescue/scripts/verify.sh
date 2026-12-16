@@ -1663,6 +1663,17 @@ else
 	bad "test-cold-boot-audit.sh missing, not executable, or invalid syntax"
 fi
 
+section "Unplugged battery/charging documented limit audit (#223)"
+if [ -x "${SCRIPT_DIR}/test-unplugged-audit.sh" ] && sh -n "${SCRIPT_DIR}/test-unplugged-audit.sh"; then
+	if "${SCRIPT_DIR}/test-unplugged-audit.sh" >/dev/null 2>&1; then
+		ok "test-unplugged-audit.sh passed (Battery, charger ✅ + #223 Open cell intact; no CI unplug/flash)"
+	else
+		bad "test-unplugged-audit.sh failed"
+	fi
+else
+	bad "test-unplugged-audit.sh missing, not executable, or invalid syntax"
+fi
+
 section "Bluetooth pairing and A2DP gap audit (#215)"
 if [ -x "${SCRIPT_DIR}/test-bt-pairing-audit.sh" ] && sh -n "${SCRIPT_DIR}/test-bt-pairing-audit.sh"; then
 	if "${SCRIPT_DIR}/test-bt-pairing-audit.sh" >/dev/null 2>&1; then

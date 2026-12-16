@@ -104,6 +104,7 @@ jobs:
             test-thermal-cooling.sh
             test-touch-accept.sh
             test-touch-selftest.sh
+            test-unplugged-audit.sh
             test-usb-audio-status.sh
             test-usb-role-audit.sh
             test-verify-sound-guard.sh
