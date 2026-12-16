@@ -39,3 +39,4 @@
 [DISPLAY_STATIC_225] ts=2026-12-16T09:18:00Z verdict=PASS_DOCUMENTED_LIMIT issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/225 commit=8cdb2ee87 verify=440/0
 [DISPLAY_STATIC_225_FIX] ts=2026-12-16T16:25:00Z verdict=PENDING_PANEL_VERIFY issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/225 commit=3d3879916 verify=440/0
 [DISPLAY_STATIC_225_VERIFY] ts=2026-12-16T17:21:00Z verdict=PENDING_PANEL_VERIFY issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/225 commit=ce95e149d verify=440/0
+[DISPLAY_STATIC_225_KEY1] ts=2026-12-16T18:22:08Z verdict=PENDING_PANEL_VERIFY issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/225 commit=8c136ddc2 verify=440/0

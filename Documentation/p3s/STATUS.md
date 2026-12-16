@@ -13,7 +13,7 @@
 
 ✅ works · 🟡 partial or opt-in · ⚪ not measured · 🔴 not working
 
-Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build v100 (`9254c692c`), docs re-measured on `main` at `4344e7a28` (older than `main` HEAD; docs/host-test only since, 2026-12-16). Results do not transfer to other units or models.
+Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build v101 (`4344e7a28`), docs re-measured on `main` at `8c136ddc2` (older than `main` HEAD; docs/host-test only since, 2026-12-16). Results do not transfer to other units or models.
 
 ## 🧱 Core
 
@@ -32,7 +32,7 @@ Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel
 
 | | Area | State | Open |
 |---|---|---|---|
-| 🟡 | Display | 1440×3200 @ 60 Hz (`simpledrm`), 71×158 mm; `keel` composites on Panfrost GLES2 (`renderD128`); `v100` `exynos_dsim_bl` `HW_TRIG_EN` + pre-`0x29` `FRAME_DONE` wake guard pending owner panel verification | Native DPU DRM (no Exynos 2100 DECON/DSIM or `s6e3had` DSC binding in mainline 7.3, [#205](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/205); post-wake full-screen RGB static observed on `v99` at `TRIG=0x3060`, `v100` fix pending same-wake panel photo, [#225](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/225)) |
+| 🟡 | Display | 1440×3200 @ 60 Hz (`simpledrm`), 71×158 mm; `keel` composites on Panfrost GLES2 (`renderD128`); `v101` `exynos_dsim_bl` `HW_TRIG_EN` + pre-`0x29` `FRAME_DONE` + `KEY1`-after-`0x29` wake fix verified at register/DDIC level (`0x0A=0x9f`, `gamma_mtp` `MATCH`), pending owner panel verification | Native DPU DRM (no Exynos 2100 DECON/DSIM or `s6e3had` DSC binding in mainline 7.3, [#205](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/205); post-wake full-screen RGB static observed on `v99` at `TRIG=0x3060`, `v101` fix pending same-wake panel photo, [#225](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/225)) |
 | ✅ | Backlight | 8..2047 over DSI, blank/wake, no yellow tint over 20 cycles | HBM (no vendor HBM gamma/ELVSS data in DTBO/shipped sources; WRCTRLD `& ~0xc0`, [#207](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/207)) |
 | ✅ | Touch | `s6sy761`, acceptance 6/6, owner confirmed | |
 | 🟡 | GPU | Mali-G78, Panfrost renders the session after an opt-in service; 30 min GL soak, 0 faults | Default on |
