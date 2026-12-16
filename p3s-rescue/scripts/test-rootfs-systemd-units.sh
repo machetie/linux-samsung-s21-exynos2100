@@ -108,6 +108,7 @@ required_units = [
     "p3s-pcie-wlan.service",
     "p3s-regdb.service",
     "p3s-gpu-init.service",
+    "p3s-wake-log.service",
 ]
 
 for req in required_units:
