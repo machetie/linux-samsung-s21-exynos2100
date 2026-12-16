@@ -119,8 +119,10 @@ def validate_haptic(defconfig_raw, dtsi_raw, dts_raw, status_raw, details_raw):
             or "hsi2c_0" not in details_raw
             or "capabilities/ff" not in details_raw):
         errs.append("status-details.md missing #190 / cs40l25a / hsi2c_0 / capabilities/ff evidence")
+    elif "#232" not in details_raw or "CHIP_NOT_REACHABLE" not in details_raw:
+        errs.append("status-details.md missing #232 / CHIP_NOT_REACHABLE haptic bus audit evidence")
     else:
-        notes.append("status-details.md documents #190 cs40l25a wiring and live capabilities/ff=0")
+        notes.append("status-details.md documents #190/#232 cs40l25a wiring, CHIP_NOT_REACHABLE, and live capabilities/ff=0")
 
     return notes, errs
 
@@ -161,6 +163,14 @@ if run_neg_ctrl:
         ok("neg-ctrl: unmeasured STATUS.md promotion away from white circle rejected cleanly")
     else:
         bad(f"neg-ctrl: failed to reject premature STATUS.md promotion (errs={neg3_errs})")
+
+    # Neg-ctrl 4: dropping #232 / CHIP_NOT_REACHABLE evidence from status-details.md must fail
+    broken_details = details_raw.replace("#232", "#000").replace("CHIP_NOT_REACHABLE", "REMOVED")
+    _, neg4_errs = validate_haptic(defconfig_raw, dtsi_raw, dts_raw, status_raw, broken_details)
+    if any("#232" in e and "CHIP_NOT_REACHABLE" in e for e in neg4_errs):
+        ok("neg-ctrl: missing #232 / CHIP_NOT_REACHABLE evidence in status-details.md rejected cleanly")
+    else:
+        bad(f"neg-ctrl: failed to reject missing #232 / CHIP_NOT_REACHABLE evidence (errs={neg4_errs})")
 
 print(f"Summary: {passes} passed, {fails} failed")
 sys.exit(0 if fails == 0 else 1)
