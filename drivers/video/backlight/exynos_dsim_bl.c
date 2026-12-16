@@ -92,10 +92,13 @@
 #define EXYNOS_DSIM_CMD_CONFIG			0x0080
 #define EXYNOS_DSIM_CMD_PKT_GO_EN		BIT(16)
 
+#define EXYNOS_DECON_GLOBAL_CON_OFF		0x0020
+#define EXYNOS_DECON_HW_TRIG_EN			BIT(0)
 #define EXYNOS_DECON_TRIG_MASK			BIT(4)
 #define EXYNOS_DECON_TRIG_TE_CNT_OFF		0x0038
 
 #define EXYNOS_DSIM_BL_BLANK_TIMEOUT_MS		50
+#define EXYNOS_DSIM_BL_WAKE_FRAME_TIMEOUT_MS	50
 #define EXYNOS_DSIM_BL_FRAME_PERIOD_US		16667
 #define EXYNOS_DSIM_BL_FIFO_TIMEOUT_US		(2 * EXYNOS_DSIM_BL_FRAME_PERIOD_US + 6666)
 #define EXYNOS_DSIM_BL_RX_TIMEOUT_US		50000
@@ -400,11 +403,61 @@ static void exynos_dsim_bl_decon_set_mask(struct exynos_dsim_bl *dsim_bl, bool m
 		return;
 
 	trig = readl(dsim_bl->decon_regs + dsim_bl->decon_trig_off);
-	if (mask)
+	if (mask) {
 		trig |= EXYNOS_DECON_TRIG_MASK;
-	else
-		trig &= ~EXYNOS_DECON_TRIG_MASK;
+	} else {
+		if (!(trig & EXYNOS_DECON_HW_TRIG_EN))
+			dev_warn_ratelimited(dsim_bl->dev,
+					     "DECON0 HW_TRIG_EN cleared (TRIG=0x%08x); restoring BIT(0)\n",
+					     trig);
+		trig = (trig & ~EXYNOS_DECON_TRIG_MASK) | EXYNOS_DECON_HW_TRIG_EN;
+	}
 	writel(trig, dsim_bl->decon_regs + dsim_bl->decon_trig_off);
+}
+
+static bool exynos_dsim_bl_wait_first_frame(struct exynos_dsim_bl *dsim_bl)
+{
+	ktime_t deadline;
+	u32 te_before, te_now, isrc;
+
+	if (!dsim_bl->decon_regs)
+		return false;
+
+	/*
+	 * After 0x01 SWRESET + 0x11 sleep-out, let DECON0 transmit at least one
+	 * frame into panel GRAM before 0x29 (DISPLAY_ON) so emission never
+	 * lights uninitialized post-SWRESET GRAM.
+	 */
+	writel(EXYNOS_DSIM_INTSRC_FRAME_DONE,
+	       dsim_bl->regs + EXYNOS_DSIM_INTSRC);
+	te_before = readl(dsim_bl->decon_regs + EXYNOS_DECON_TRIG_TE_CNT_OFF);
+
+	exynos_dsim_bl_decon_set_mask(dsim_bl, false);
+	dsim_bl->decon_held_masked = false;
+
+	deadline = ktime_add_ms(ktime_get(),
+				EXYNOS_DSIM_BL_WAKE_FRAME_TIMEOUT_MS);
+	while (ktime_before(ktime_get(), deadline)) {
+		isrc = readl(dsim_bl->regs + EXYNOS_DSIM_INTSRC);
+		if (isrc & EXYNOS_DSIM_INTSRC_FRAME_DONE)
+			return true;
+		usleep_range(500, 1000);
+	}
+
+	isrc = readl(dsim_bl->regs + EXYNOS_DSIM_INTSRC);
+	if (isrc & EXYNOS_DSIM_INTSRC_FRAME_DONE)
+		return true;
+
+	te_now = readl(dsim_bl->decon_regs + EXYNOS_DECON_TRIG_TE_CNT_OFF);
+	dev_warn_ratelimited(dsim_bl->dev,
+			     "DSIM0 no FRAME_DONE within %u ms after TRIG unmask (TRIG=0x%08x TE=0x%08x->0x%08x MIPI=0x%08x DPHY=0x%08x INTSRC=0x%08x)\n",
+			     EXYNOS_DSIM_BL_WAKE_FRAME_TIMEOUT_MS,
+			     readl(dsim_bl->decon_regs + dsim_bl->decon_trig_off),
+			     te_before, te_now,
+			     readl(dsim_bl->regs + EXYNOS_DSIM_MIPI_STATUS),
+			     readl(dsim_bl->regs + EXYNOS_DSIM_DPHY_STATUS),
+			     isrc);
+	return false;
 }
 
 static void exynos_dsim_bl_record_tx(struct exynos_dsim_bl *dsim_bl,
@@ -1332,6 +1385,18 @@ static int exynos_dsim_bl_wake_on(struct exynos_dsim_bl *dsim_bl, int mode,
 			ret = r;
 	}
 
+	if (do_reinit && we_masked && dsim_bl->decon_regs) {
+		if (use_key1) {
+			r = exynos_dsim_bl_set_keys(dsim_bl, EXYNOS_DSIM_KEY1,
+						    false);
+			if (r)
+				ret = r;
+			use_key1 = false;
+		}
+		exynos_dsim_bl_wait_first_frame(dsim_bl);
+		we_masked = false;
+	}
+
 	r = exynos_dsim_bl_send_dcs(dsim_bl, MIPI_DCS_SET_DISPLAY_ON);
 	if (r)
 		ret = r;
@@ -1490,19 +1555,25 @@ static int dcs_state_show(struct seq_file *m, void *v)
 	};
 	struct exynos_dsim_bl *dsim_bl = m->private;
 	struct exynos_dsim_bl_read_res res;
-	u32 trig = 0, te_cnt = 0;
+	u32 global = 0, trig = 0, te_cnt = 0;
+	u32 mipi_st, dphy_st, isrc;
 	size_t i;
 
 	mutex_lock(&dsim_bl->lock);
 	if (dsim_bl->decon_regs) {
+		global = readl(dsim_bl->decon_regs + EXYNOS_DECON_GLOBAL_CON_OFF);
 		trig = readl(dsim_bl->decon_regs + dsim_bl->decon_trig_off);
 		te_cnt = readl(dsim_bl->decon_regs + EXYNOS_DECON_TRIG_TE_CNT_OFF);
 	}
+	mipi_st = readl(dsim_bl->regs + EXYNOS_DSIM_MIPI_STATUS);
+	dphy_st = readl(dsim_bl->regs + EXYNOS_DSIM_DPHY_STATUS);
+	isrc = readl(dsim_bl->regs + EXYNOS_DSIM_INTSRC);
 	seq_printf(m,
-		   "blanked=%u dbv=%u off_mode=%d mask_decon=%u decon_held=%u decon_trig=0x%08x decon_te=0x%08x lp=%u tx_lp=%u pkt_go=%u presc=%u\n",
+		   "blanked=%u dbv=%u off_mode=%d mask_decon=%u decon_held=%u decon_global=0x%08x decon_trig=0x%08x decon_te=0x%08x dsim_mipi=0x%08x dsim_dphy=0x%08x dsim_isrc=0x%08x lp=%u tx_lp=%u pkt_go=%u presc=%u\n",
 		   dsim_bl->blanked, dsim_bl->current_dbv,
 		   READ_ONCE(off_mode), READ_ONCE(mask_decon),
-		   dsim_bl->decon_held_masked, trig, te_cnt,
+		   dsim_bl->decon_held_masked, global, trig, te_cnt,
+		   mipi_st, dphy_st, isrc,
 		   READ_ONCE(read_lp), READ_ONCE(read_tx_lp),
 		   READ_ONCE(read_pkt_go), READ_ONCE(read_prescaler));
 
