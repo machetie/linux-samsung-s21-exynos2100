@@ -717,13 +717,15 @@ static void panel_model_on_tx(u8 dtype, u8 cmd, const u8 *data, u16 dlen)
 						       g_hw.bank[i].len);
 				}
 			}
-		} else if (cmd == MIPI_DCS_SET_DISPLAY_OFF)
-			g_hw.panel_display_on = false;
-		else if (cmd == MIPI_DCS_SET_DISPLAY_ON) {
+		} else if (cmd == MIPI_DCS_SET_DISPLAY_OFF) {
+			if (g_hw.panel_keys & EXYNOS_DSIM_KEY1)
+				g_hw.panel_display_on = false;
+		} else if (cmd == MIPI_DCS_SET_DISPLAY_ON) {
 			u16 doff = 0;
 			struct mock_panel_slot *s0f = panel_find_slot(0x0f, 0, &doff);
 
-			g_hw.panel_display_on = true;
+			if (g_hw.panel_keys & EXYNOS_DSIM_KEY1)
+				g_hw.panel_display_on = true;
 			panel_model_update_status_regs();
 			g_hw.panel_diag_at_29 = s0f ? s0f->data[0] : 0;
 			g_hw.panel_slpin_alt_at_29 = g_hw.panel_slpin_alt;
@@ -1994,10 +1996,150 @@ int main(void)
 	assert(g_hw.mutex_depth == 0);
 	printf("PASS: #225 stalled DECON0 FRAME_DONE bounded at 50ms with diagnostic warning and clean wake unlock\n");
 
-	printf("ALL_TESTS_PASSED (28)\n");
+	/* 29. #225: KEY1 stays unlocked across FRAME_DONE wait and 0x29, locked only AFTER 0x29; modes 0/1/2/3 intact */
+	{
+		struct exynos_dsim_bl_read_res res;
+		int idx_11 = -1, idx_29 = -1, idx_k1_off = -1, idx_k2_off = -1, idx_k3_off = -1;
+		int k;
+		bool k1_off_between_11_and_29 = false;
+
+		reset_hw();
+		init_bl_dev(&priv, &bd, &dev);
+		panel_model_init();
+		priv.decon_regs = g_hw.mock_decon_mmio;
+		priv.decon_trig_off = 0x30;
+		enable = true;
+		off_mode = DSIM_BL_OFF_KEY_28_10;
+		mask_decon = false;
+		wake_reinit = true;
+		wake_swreset = true;
+		wake_diag_retry = true;
+		bl_sync = true;
+		g_hw.allow_sleep_cmds = true;
+
+		bd.props.power = FB_BLANK_POWERDOWN;
+		assert(exynos_dsim_bl_update_status(&bd) == 0);
+		assert(g_hw.panel_sleeping == true && g_hw.panel_display_on == false);
+		assert(g_hw.panel_keys == 0);
+
+		g_hw.num_pkts = 0;
+		bd.props.power = FB_BLANK_UNBLANK;
+		bd.props.brightness = 2047;
+		assert(exynos_dsim_bl_update_status(&bd) == 0);
+
+		for (k = 0; k < g_hw.num_pkts; k++) {
+			if (g_hw.pkts[k].dtype == MIPI_DSI_DCS_SHORT_WRITE &&
+			    g_hw.pkts[k].dcs_cmd == MIPI_DCS_EXIT_SLEEP_MODE) {
+				idx_11 = k;
+			} else if (g_hw.pkts[k].dtype == MIPI_DSI_DCS_SHORT_WRITE &&
+				   g_hw.pkts[k].dcs_cmd == MIPI_DCS_SET_DISPLAY_ON) {
+				idx_29 = k;
+			} else if (g_hw.pkts[k].dtype == MIPI_DSI_DCS_LONG_WRITE &&
+				   g_hw.pkts[k].payload == 0x005a5a9fU) {
+				if (idx_11 >= 0 && idx_29 < 0)
+					k1_off_between_11_and_29 = true;
+				if (idx_29 >= 0 && idx_k1_off < 0)
+					idx_k1_off = k;
+			} else if (g_hw.pkts[k].dtype == MIPI_DSI_DCS_LONG_WRITE &&
+				   g_hw.pkts[k].payload == 0x00a5a5f0U &&
+				   idx_11 >= 0 && idx_29 < 0) {
+				idx_k2_off = k;
+			} else if (g_hw.pkts[k].dtype == MIPI_DSI_DCS_LONG_WRITE &&
+				   g_hw.pkts[k].payload == 0x00a5a5fcU &&
+				   idx_11 >= 0 && idx_29 < 0) {
+				idx_k3_off = k;
+			}
+		}
+
+		assert(idx_11 >= 0 && idx_29 > idx_11);
+		assert(idx_k2_off > idx_11 && idx_k2_off < idx_29);
+		assert(idx_k3_off > idx_11 && idx_k3_off < idx_29);
+		assert(!k1_off_between_11_and_29);
+		assert(idx_k1_off > idx_29);
+		assert(g_hw.panel_frames_before_29 >= 1);
+		assert(g_hw.mock_decon_mmio[0x30 / 4] == 0x00003061U);
+		assert(g_hw.panel_display_on == true);
+		assert(g_hw.panel_keys == 0);
+		assert(g_hw.mutex_depth == 0);
+
+		exynos_dsim_bl_read_dcs_locked(&priv, MIPI_DCS_GET_POWER_MODE, 1, &res);
+		assert(res.ret == 0 && res.ecc_ok && res.data_len == 1 && res.data[0] == 0x9f);
+
+		/* Verify off_mode=0/1/2 ordering semantics remain intact */
+		for (k = 0; k <= 2; k++) {
+			bool saw_k1_on = false, saw_k1_off = false, saw_10 = false, saw_11 = false;
+			int p;
+
+			reset_hw();
+			init_bl_dev(&priv, &bd, &dev);
+			priv.decon_regs = g_hw.mock_decon_mmio;
+			priv.decon_trig_off = 0x30;
+			off_mode = k;
+			g_hw.allow_sleep_cmds = true;
+
+			bd.props.power = FB_BLANK_POWERDOWN;
+			assert(exynos_dsim_bl_update_status(&bd) == 0);
+			for (p = 0; p < g_hw.num_pkts; p++) {
+				if (g_hw.pkts[p].dtype == MIPI_DSI_DCS_SHORT_WRITE &&
+				    g_hw.pkts[p].dcs_cmd == MIPI_DCS_ENTER_SLEEP_MODE)
+					saw_10 = true;
+			}
+			assert(saw_10 == (k == DSIM_BL_OFF_28_10));
+
+			g_hw.num_pkts = 0;
+			bd.props.power = FB_BLANK_UNBLANK;
+			bd.props.brightness = 500;
+			assert(exynos_dsim_bl_update_status(&bd) == 0);
+			for (p = 0; p < g_hw.num_pkts; p++) {
+				if (g_hw.pkts[p].dtype == MIPI_DSI_DCS_SHORT_WRITE &&
+				    g_hw.pkts[p].dcs_cmd == MIPI_DCS_EXIT_SLEEP_MODE)
+					saw_11 = true;
+				else if (g_hw.pkts[p].dtype == MIPI_DSI_DCS_LONG_WRITE &&
+					 g_hw.pkts[p].payload == 0x00a5a59fU)
+					saw_k1_on = true;
+				else if (g_hw.pkts[p].dtype == MIPI_DSI_DCS_LONG_WRITE &&
+					 g_hw.pkts[p].payload == 0x005a5a9fU)
+					saw_k1_off = true;
+			}
+			assert(saw_11 == (k == DSIM_BL_OFF_28_10));
+			assert(saw_k1_on == (k == DSIM_BL_OFF_KEY_28 || bl_sync));
+			assert(saw_k1_off == (k == DSIM_BL_OFF_KEY_28 || bl_sync));
+			assert(g_hw.mutex_depth == 0);
+		}
+		printf("PASS: #225 KEY1 stays unlocked through FRAME_DONE and 0x29, locked after 0x29 (0x0A=0x9f, modes 0/1/2/3 intact)\n");
+	}
+
+	printf("ALL_TESTS_PASSED (29)\n");
 	return 0;
 }
 EOF
 
 cc -Wall -Wextra -Wno-unused-parameter -Werror -O2 -I"${INC_DIR}" -I"${REPO_ROOT}" "${TEST_C}" -o "${TMPDIR_HOST}/test_runner"
 "${TMPDIR_HOST}/test_runner"
+
+# Negative control (#225): locking KEY1 before wait_first_frame()/0x29 must fail
+NEG_REPO="${TMPDIR_HOST}/neg_repo"
+mkdir -p "${NEG_REPO}/drivers/video/backlight"
+python3 - "${DRIVER_C}" "${NEG_REPO}/drivers/video/backlight/exynos_dsim_bl.c" <<'PYEOF'
+import sys
+
+src = open(sys.argv[1], "r", encoding="utf-8").read()
+needle = "\texynos_dsim_bl_wait_first_frame(dsim_bl);"
+inject = (
+    "\tif (use_key1) {\n"
+    "\t\tr = exynos_dsim_bl_set_keys(dsim_bl, EXYNOS_DSIM_KEY1, false);\n"
+    "\t\tif (r)\n"
+    "\t\t\tret = r;\n"
+    "\t\tuse_key1 = false;\n"
+    "\t}\n"
+    "\texynos_dsim_bl_wait_first_frame(dsim_bl);"
+)
+assert src.count(needle) == 1, f"expected 1 wait_first_frame call, got {src.count(needle)}"
+open(sys.argv[2], "w", encoding="utf-8").write(src.replace(needle, inject, 1))
+PYEOF
+cc -Wall -Wextra -Wno-unused-parameter -Werror -O2 -I"${INC_DIR}" -I"${NEG_REPO}" "${TEST_C}" -o "${TMPDIR_HOST}/test_runner_neg"
+if ( "${TMPDIR_HOST}/test_runner_neg" ) >/dev/null 2>&1; then
+	echo "FAIL: negative control passed when KEY1 was locked before 0x29" >&2
+	exit 1
+fi
+echo "PASS: #225 negative control rejected premature KEY1 lock before 0x29"

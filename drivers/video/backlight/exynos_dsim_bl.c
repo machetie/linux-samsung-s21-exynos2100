@@ -1385,14 +1385,12 @@ static int exynos_dsim_bl_wake_on(struct exynos_dsim_bl *dsim_bl, int mode,
 			ret = r;
 	}
 
+	/*
+	 * s6e3had gates MIPI_DCS_SET_DISPLAY_ON (0x29) behind KEY1 (0x9F);
+	 * keep KEY1 unlocked across wait_first_frame() and 0x29, then lock
+	 * it immediately after 0x29 completes.
+	 */
 	if (do_reinit && we_masked && dsim_bl->decon_regs) {
-		if (use_key1) {
-			r = exynos_dsim_bl_set_keys(dsim_bl, EXYNOS_DSIM_KEY1,
-						    false);
-			if (r)
-				ret = r;
-			use_key1 = false;
-		}
 		exynos_dsim_bl_wait_first_frame(dsim_bl);
 		we_masked = false;
 	}
