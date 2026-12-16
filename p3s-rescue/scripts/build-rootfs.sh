@@ -705,6 +705,524 @@ WantedBy=graphical.target
 EOF
 sudo -n ln -sf /etc/systemd/system/p3s-dpms-bl-sync.service "${MNT}/etc/systemd/system/graphical.target.wants/p3s-dpms-bl-sync.service"
 
+# Log display wake/blank hardware state to /var/log/p3s-wake.log (#225)
+sudo -n tee "${MNT}/usr/local/sbin/p3s-wake-log" > /dev/null <<'EOF'
+#!/usr/bin/python3
+"""Event-driven display wake/blank hardware state logger for p3s (#225)."""
+
+from datetime import datetime, timezone
+import glob
+import json
+import mmap
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+DEFAULT_LOG_PATH = "/var/log/p3s-wake.log"
+DEFAULT_MAX_BYTES = 5 * 1024 * 1024
+DEFAULT_DEBUG_DIR = "/sys/kernel/debug/exynos-dsim-backlight"
+DEFAULT_BL_DIR = "/sys/class/backlight/s6e3had-backlight"
+DEFAULT_BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
+DEFAULT_DEVMEM_PATH = "/dev/mem"
+DEFAULT_EVENT_CMD = ["journalctl", "-f", "-n", "0", "-u", "p3s-dpms-bl-sync", "-o", "cat"]
+
+DECON0_BASE = 0x19F00000
+DECON0_TRIG_OFF = 0x0030
+DECON0_TE_CNT_OFF = 0x0038
+DSIM0_BASE = 0x19EC0000
+DSIM0_INTSRC_OFF = 0x0050
+DSIM_ERR_MASK = 0x00F0C000
+FRAME_DONE_BIT = 1 << 24
+
+EVENT_RE = re.compile(r"^dpms=(On|Off)\s+->\s+bl_power=(\d+)\b")
+TX_LINE_RE = re.compile(
+    r"seq=(\d+)\s+t_ms=(\d+)\s+bl_power=(-?\d+)\s+br=(-?\d+)\s+blank=(\d+)\s+"
+    r"mode=(\d+)\s+cmd=(.+?)\s+hdr=0x([0-9a-fA-F]+)\s+payload=0x([0-9a-fA-F]+)\s+"
+    r"fifo_pre=0x([0-9a-fA-F]+)\s+fifo_post=0x([0-9a-fA-F]+)\s+"
+    r"isrc=0x([0-9a-fA-F]+)\s+ret=(-?\d+)"
+)
+DCS_REG_LINE_RE = re.compile(
+    r"reg=0x([0-9a-fA-F]+)\s+ret=(-?\d+)\s+isrc=0x([0-9a-fA-F]+)\s+.*"
+    r"ecc=([^\s]+)\s+err=0x([0-9a-fA-F]+)\s+len=\d+\s+data=([0-9a-fA-F]+|none)"
+)
+
+_running = True
+
+
+def _stop(_signum, _frame):
+    global _running
+    _running = False
+
+
+def read_stripped(path):
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        return fh.read().strip()
+
+
+def find_bl_dir():
+    env_dir = os.environ.get("P3S_WAKE_LOG_BL_DIR")
+    if env_dir:
+        return env_dir
+    if os.path.isdir(DEFAULT_BL_DIR):
+        return DEFAULT_BL_DIR
+    paths = sorted(glob.glob("/sys/class/backlight/*"))
+    return paths[0] if paths else DEFAULT_BL_DIR
+
+
+def count_fdone_warns():
+    dmesg_cmd = os.environ.get("P3S_WAKE_LOG_DMESG_CMD")
+    cmd = shlex.split(dmesg_cmd) if dmesg_cmd else ["dmesg"]
+    try:
+        out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError):
+        return 0
+    return sum(1 for ln in out.splitlines() if "DSIM0 no FRAME_DONE" in ln)
+
+
+def read_tx_fdone_rel(debug_dir, last_0x29_seq, warn_base):
+    tx_path = os.path.join(debug_dir, "tx_journal")
+    try:
+        txt = read_stripped(tx_path)
+    except OSError:
+        return "err", last_0x29_seq, warn_base
+
+    entries = []
+    for line in txt.splitlines():
+        m = TX_LINE_RE.match(line.strip())
+        if not m:
+            continue
+        entries.append({
+            "seq": int(m.group(1)),
+            "t_ms": int(m.group(2)),
+            "cmd": m.group(7).strip(),
+            "isrc": int(m.group(12), 16),
+            "ret": int(m.group(13)),
+        })
+
+    cands = [e for e in entries if e["cmd"] == "DCS 0x29" and e["seq"] > last_0x29_seq]
+    if not cands:
+        warn_now = count_fdone_warns()
+        if warn_now > warn_base:
+            return "evicted_warn", last_0x29_seq, warn_now
+        return "evicted_no_warn", last_0x29_seq, warn_now
+
+    e29 = cands[-1]
+    new_last = e29["seq"]
+    k2_pre = [e for e in entries if e["cmd"] == "KEY2 OFF" and e["seq"] < e29["seq"]]
+    delta_ms = (e29["t_ms"] - k2_pre[-1]["t_ms"]) if k2_pre else -1
+    has_fdone = bool(e29["isrc"] & FRAME_DONE_BIT)
+    if e29["ret"] == 0 and has_fdone and delta_ms >= 0:
+        return f"before:{delta_ms}ms", new_last, warn_base
+    if e29["ret"] == 0 and has_fdone:
+        return "before:unknown", new_last, warn_base
+    if delta_ms >= 0:
+        return f"missing:{delta_ms}ms", new_last, warn_base
+    return "missing:unknown", new_last, warn_base
+
+
+def read_mmio_200ms():
+    mmio_file = os.environ.get("P3S_WAKE_LOG_MMIO_FILE")
+    wait_s = float(os.environ.get("P3S_WAKE_LOG_TE_WAIT_S", "0.2"))
+    if mmio_file:
+        with open(mmio_file, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if wait_s > 0:
+            time.sleep(wait_s)
+        te_delta = (int(data["te1"]) - int(data["te0"])) & 0xFFFF
+        trig = int(str(data["decon_trig"]), 0)
+        isrc = data.get("dsim_isrc")
+        return trig, te_delta, (int(str(isrc), 0) if isrc is not None else None)
+
+    devmem = os.environ.get("P3S_WAKE_LOG_DEVMEM", DEFAULT_DEVMEM_PATH)
+    fd = os.open(devmem, os.O_RDONLY | os.O_SYNC)
+    try:
+        m_decon = mmap.mmap(fd, 4096, mmap.MAP_SHARED, mmap.PROT_READ, offset=DECON0_BASE)
+        m_dsim = mmap.mmap(fd, 4096, mmap.MAP_SHARED, mmap.PROT_READ, offset=DSIM0_BASE)
+        v_decon = memoryview(m_decon).cast("I")
+        v_dsim = memoryview(m_dsim).cast("I")
+        try:
+            te0 = v_decon[DECON0_TE_CNT_OFF >> 2] & 0xFFFF
+            if wait_s > 0:
+                time.sleep(wait_s)
+            te1 = v_decon[DECON0_TE_CNT_OFF >> 2] & 0xFFFF
+            trig = v_decon[DECON0_TRIG_OFF >> 2]
+            isrc = v_dsim[DSIM0_INTSRC_OFF >> 2]
+            return trig, (te1 - te0) & 0xFFFF, isrc
+        finally:
+            v_decon.release()
+            v_dsim.release()
+            m_decon.close()
+            m_dsim.close()
+    finally:
+        os.close(fd)
+
+
+def parse_dcs_line(line):
+    m = DCS_REG_LINE_RE.match(line.strip())
+    if not m:
+        return None
+    return {
+        "reg": m.group(1).lower(),
+        "ret": int(m.group(2)),
+        "isrc": int(m.group(3), 16),
+        "ecc": m.group(4),
+        "err": int(m.group(5), 16),
+        "data": m.group(6).lower(),
+    }
+
+
+def read_dcs_probe(debug_dir, reg_hex):
+    reg_path = os.path.join(debug_dir, "dcs_reg")
+    mock_path = os.path.join(debug_dir, f"dcs_reg_{reg_hex.lower()}")
+    try:
+        if os.path.exists(mock_path):
+            txt = read_stripped(mock_path)
+        else:
+            with open(reg_path, "w", encoding="ascii") as fh:
+                fh.write(f"{reg_hex} 1 0 0\n")
+            txt = read_stripped(reg_path)
+        parsed = parse_dcs_line(txt)
+        if not parsed:
+            return "err", 0x8000
+        if parsed["ret"] != 0 or "(OK)" not in parsed["ecc"] or parsed["data"] == "none":
+            return "err", parsed["err"] | 0x8000
+        return parsed["data"], parsed["err"]
+    except OSError:
+        return "err", 0x8000
+
+
+def collect_sample(event_name, last_0x29_seq, warn_base):
+    debug_dir = os.environ.get("P3S_WAKE_LOG_DEBUG_DIR", DEFAULT_DEBUG_DIR)
+    bl_dir = find_bl_dir()
+    boot_id_path = os.environ.get("P3S_WAKE_LOG_BOOT_ID_PATH", DEFAULT_BOOT_ID_PATH)
+
+    if event_name == "wake":
+        fdone_str, last_0x29_seq, warn_base = read_tx_fdone_rel(debug_dir, last_0x29_seq, warn_base)
+    else:
+        fdone_str = "na"
+
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    try:
+        boot_id = read_stripped(boot_id_path)
+    except OSError:
+        boot_id = "unknown"
+
+    try:
+        bl_power = read_stripped(os.path.join(bl_dir, "bl_power"))
+    except OSError:
+        bl_power = "unknown"
+
+    hdr = {}
+    regs = {}
+    try:
+        state_txt = read_stripped(os.path.join(debug_dir, "dcs_state"))
+        lines = state_txt.splitlines()
+        if lines:
+            for tok in lines[0].split():
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    hdr[k] = v
+        for ln in lines[1:]:
+            parsed = parse_dcs_line(ln)
+            if parsed:
+                regs[parsed["reg"]] = parsed
+    except OSError:
+        pass
+
+    dbv = hdr.get("dbv")
+    if dbv is None:
+        try:
+            dbv = read_stripped(os.path.join(bl_dir, "actual_brightness"))
+        except OSError:
+            dbv = "unknown"
+
+    bta_err = 0
+    reg_vals = {}
+    for reg_hex in ("0a", "0e", "05"):
+        ent = regs.get(reg_hex)
+        if not ent or ent["ret"] != 0 or "(OK)" not in ent["ecc"] or ent["data"] == "none":
+            reg_vals[reg_hex] = "err"
+            bta_err |= (ent["err"] if ent else 0) | 0x8000
+        else:
+            reg_vals[reg_hex] = ent["data"]
+            bta_err |= ent["err"]
+
+    for reg_hex in ("0f", "ba"):
+        val, err_bits = read_dcs_probe(debug_dir, reg_hex)
+        reg_vals[reg_hex] = val
+        bta_err |= err_bits
+
+    try:
+        mmio_trig, te_delta, mmio_isrc = read_mmio_200ms()
+    except OSError:
+        mmio_trig, te_delta, mmio_isrc = None, -1, None
+
+    if mmio_trig is not None:
+        decon_trig = f"0x{mmio_trig:08x}"
+    else:
+        decon_trig = hdr.get("decon_trig", "unknown")
+
+    if mmio_isrc is not None:
+        isrc_val = mmio_isrc
+        dsim_isrc = f"0x{isrc_val:08x}"
+    elif "dsim_isrc" in hdr:
+        isrc_val = int(hdr["dsim_isrc"], 16)
+        dsim_isrc = hdr["dsim_isrc"]
+    else:
+        isrc_val = 0
+        dsim_isrc = "unknown"
+
+    dsim_err = f"0x{isrc_val & DSIM_ERR_MASK:08x}" if dsim_isrc != "unknown" else "unknown"
+    line = (
+        f"ts={ts} event={event_name} boot_id={boot_id} bl_power={bl_power} dbv={dbv} "
+        f"decon_trig={decon_trig} te_delta_200ms={te_delta} fdone_0x29={fdone_str} "
+        f"dcs_0x0a={reg_vals['0a']} dcs_0x0e={reg_vals['0e']} dcs_0x0f={reg_vals['0f']} "
+        f"dcs_0x05={reg_vals['05']} dcs_0xba={reg_vals['ba']} "
+        f"dsim_isrc={dsim_isrc} dsim_err={dsim_err} bta_err=0x{bta_err:04x}"
+    )
+    return line, last_0x29_seq, warn_base
+
+
+def append_with_rotate(log_path, max_bytes, line):
+    parent = os.path.dirname(log_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    if os.path.exists(log_path) and os.path.getsize(log_path) >= max_bytes:
+        os.replace(log_path, f"{log_path}.1")
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def main():
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    log_path = os.environ.get("P3S_WAKE_LOG_FILE", DEFAULT_LOG_PATH)
+    max_bytes = int(os.environ.get("P3S_WAKE_LOG_MAX_BYTES", str(DEFAULT_MAX_BYTES)))
+    ev_cmd_env = os.environ.get("P3S_WAKE_LOG_EVENT_CMD")
+    event_cmd = shlex.split(ev_cmd_env) if ev_cmd_env else DEFAULT_EVENT_CMD
+    exit_on_eof = os.environ.get("P3S_WAKE_LOG_EXIT_ON_EOF", "0") == "1"
+
+    last_0x29_seq = 0
+    warn_base = count_fdone_warns()
+
+    while _running:
+        proc = subprocess.Popen(
+            event_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+        try:
+            assert proc.stdout is not None
+            while _running:
+                raw = proc.stdout.readline()
+                if raw == "":
+                    break
+                m = EVENT_RE.match(raw.strip())
+                if not m:
+                    continue
+                event_name = "wake" if m.group(1) == "On" else "blank"
+                line, last_0x29_seq, warn_base = collect_sample(event_name, last_0x29_seq, warn_base)
+                append_with_rotate(log_path, max_bytes, line)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        if exit_on_eof or not _running:
+            break
+        time.sleep(1.0)
+
+
+if __name__ == "__main__":
+    main()
+EOF
+sudo -n chmod 0755 "${MNT}/usr/local/sbin/p3s-wake-log"
+sudo -n tee "${MNT}/etc/systemd/system/p3s-wake-log.service" > /dev/null <<'EOF'
+[Unit]
+Description=p3s: log display wake and blank hardware state
+After=systemd-journald.service
+Before=p3s-dpms-bl-sync.service
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/sbin/p3s-wake-log
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo -n ln -sf /etc/systemd/system/p3s-wake-log.service "${MNT}/etc/systemd/system/multi-user.target.wants/p3s-wake-log.service"
+
+sudo -n tee "${MNT}/usr/local/bin/p3s-wake-last" > /dev/null <<'EOF'
+#!/usr/bin/python3
+"""Print the last 20 display wakes and mark any differing from the median of the last 50 (#225)."""
+
+import argparse
+import os
+import sys
+
+DEFAULT_LOG_PATH = "/var/log/p3s-wake.log"
+STRICT_FIELDS = (
+    "bl_power",
+    "decon_trig",
+    "fdone_state",
+    "dcs_0x0a",
+    "dcs_0x0e",
+    "dcs_0x0f",
+    "dcs_0x05",
+    "dcs_0xba",
+    "dsim_err",
+    "bta_err",
+)
+
+
+def parse_line(line):
+    fields = {}
+    for tok in line.strip().split():
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            fields[k] = v
+    fdone_raw = fields.get("fdone_0x29", "unknown")
+    if ":" in fdone_raw:
+        st, ms_s = fdone_raw.split(":", 1)
+        fields["fdone_state"] = st
+        if ms_s.endswith("ms") and ms_s[:-2].isdigit():
+            fields["fdone_ms"] = ms_s[:-2]
+    else:
+        fields["fdone_state"] = fdone_raw
+    return fields
+
+
+def read_wakes(log_path):
+    wakes = []
+    for path in (f"{log_path}.1", log_path):
+        if not os.path.isfile(path):
+            continue
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                ln = raw.strip()
+                if not ln:
+                    continue
+                fields = parse_line(ln)
+                if fields.get("event") == "wake":
+                    wakes.append((ln, fields))
+    return wakes
+
+
+def lower_median(vals):
+    s = sorted(vals)
+    return s[len(s) // 2]
+
+
+def num_median(vals):
+    s = sorted(vals)
+    return s[len(s) // 2]
+
+
+def compute_medians(ref_wakes):
+    med = {}
+    for key in STRICT_FIELDS:
+        vals = [f[key] for _, f in ref_wakes if key in f]
+        if vals:
+            med[key] = lower_median(vals)
+    for nkey in ("te_delta_200ms", "dbv", "fdone_ms"):
+        nvals = []
+        for _, f in ref_wakes:
+            v = f.get(nkey, "")
+            if v.lstrip("-").isdigit():
+                nvals.append(int(v))
+        if nvals:
+            med[nkey] = num_median(nvals)
+    return med
+
+
+def wake_diffs(fields, med):
+    diffs = []
+    for key in STRICT_FIELDS:
+        if key in med and fields.get(key) != med[key]:
+            diffs.append(f"{key}={fields.get(key, 'missing')}!={med[key]}")
+
+    if "te_delta_200ms" in med:
+        te_s = fields.get("te_delta_200ms", "")
+        if not te_s.lstrip("-").isdigit():
+            diffs.append(f"te_delta_200ms={te_s or 'missing'}!={med['te_delta_200ms']}")
+        else:
+            te_v = int(te_s)
+            if te_v <= 0 or abs(te_v - med["te_delta_200ms"]) > 2:
+                diffs.append(f"te_delta_200ms={te_v}!={med['te_delta_200ms']}")
+
+    if "fdone_ms" in fields:
+        f_ms = int(fields["fdone_ms"])
+        if f_ms > 50:
+            diffs.append(f"fdone_ms={f_ms}>50")
+
+    if "dbv" in med and med["dbv"] > 0:
+        dbv_s = fields.get("dbv", "")
+        if not dbv_s.isdigit() or int(dbv_s) <= 0:
+            diffs.append(f"dbv={dbv_s or 'missing'}!={med['dbv']}")
+    return diffs
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Show last 20 wakes vs median of last 50")
+    parser.add_argument(
+        "--log",
+        default=os.environ.get("P3S_WAKE_LOG_FILE", DEFAULT_LOG_PATH),
+        help="Path to p3s wake log",
+    )
+    parser.add_argument(
+        "--fail-on-diff",
+        action="store_true",
+        help="Exit non-zero if any shown wake differs from the median",
+    )
+    args = parser.parse_args()
+
+    wakes = read_wakes(args.log)
+    if not wakes:
+        print(f"p3s-wake-last: no wake entries in {args.log}")
+        return 0
+
+    ref_wakes = wakes[-50:]
+    show_wakes = wakes[-20:]
+    med = compute_medians(ref_wakes)
+
+    med_parts = [f"{k}={med[k]}" for k in (*STRICT_FIELDS, "te_delta_200ms", "dbv", "fdone_ms") if k in med]
+    print(f"MEDIAN(ref={len(ref_wakes)}): {' '.join(med_parts)}")
+
+    diff_count = 0
+    for ln, fields in show_wakes:
+        diffs = wake_diffs(fields, med)
+        if diffs:
+            diff_count += 1
+            print(f"* DIFF {ln} [diff: {','.join(diffs)}]")
+        else:
+            print(f"  OK   {ln}")
+
+    print(f"SUMMARY: shown={len(show_wakes)} ref={len(ref_wakes)} diff={diff_count}")
+    if args.fail_on_diff and diff_count > 0:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+EOF
+sudo -n chmod 0755 "${MNT}/usr/local/bin/p3s-wake-last"
+
 # p3s panel: 1440x3200
 sudo -n mkdir -p "${MNT}/etc/phosh"
 sudo -n tee "${MNT}/etc/phosh/phoc.ini" > /dev/null <<'EOF'
