@@ -495,6 +495,11 @@ static struct {
 	int mock_rxfifo_len;
 	int mock_rxfifo_pos;
 	u32 mock_decon_mmio[0x40];
+	s64 mock_te_accum_ns;
+	bool mock_frame_done;
+	bool block_frame_done;
+	u32 panel_frames_since_swreset;
+	u32 panel_frames_before_29;
 	u32 initial_escmode;
 	/* Simulated s6e3had panel DDI model */
 	bool use_panel_model;
@@ -704,6 +709,8 @@ static void panel_model_on_tx(u8 dtype, u8 cmd, const u8 *data, u16 dlen)
 				g_hw.panel_gamma_latched = false;
 				g_hw.panel_diag_func_ok = true;
 				g_hw.panel_slpin_alt = false;
+				g_hw.panel_frames_since_swreset = 0;
+				g_hw.panel_frames_before_29 = 0;
 				for (i = 0; i < g_hw.bank_cnt; i++) {
 					if (g_hw.bank[i].volatile_in_slp)
 						memset(g_hw.bank[i].data, 0x00,
@@ -720,6 +727,7 @@ static void panel_model_on_tx(u8 dtype, u8 cmd, const u8 *data, u16 dlen)
 			panel_model_update_status_regs();
 			g_hw.panel_diag_at_29 = s0f ? s0f->data[0] : 0;
 			g_hw.panel_slpin_alt_at_29 = g_hw.panel_slpin_alt;
+			g_hw.panel_frames_before_29 = g_hw.panel_frames_since_swreset;
 		} else if (cmd == MIPI_DCS_ENTER_SLEEP_MODE) {
 			g_hw.panel_sleeping = true;
 			g_hw.panel_slpin_alt = !g_hw.panel_slpin_alt;
@@ -841,7 +849,21 @@ ktime_t mock_ktime_get(void)
 
 void mock_advance_ns(long ns)
 {
+	u32 trig = g_hw.mock_decon_mmio[0x30 / 4];
+
 	g_hw.now_ns += ns;
+	if ((trig & EXYNOS_DECON_TRIG_MASK) == 0 &&
+	    (trig & EXYNOS_DECON_HW_TRIG_EN) != 0 &&
+	    !g_hw.block_frame_done) {
+		g_hw.mock_te_accum_ns += ns;
+		while (g_hw.mock_te_accum_ns >= (long)EXYNOS_DSIM_BL_FRAME_PERIOD_US * 1000L) {
+			g_hw.mock_te_accum_ns -= (long)EXYNOS_DSIM_BL_FRAME_PERIOD_US * 1000L;
+			g_hw.mock_decon_mmio[EXYNOS_DECON_TRIG_TE_CNT_OFF / 4] += 0x00010001U;
+			g_hw.mock_frame_done = true;
+			if (!g_hw.panel_sleeping)
+				g_hw.panel_frames_since_swreset++;
+		}
+	}
 }
 
 void mock_dev_warn(struct device *dev, const char *fmt, ...)
@@ -909,7 +931,8 @@ u32 mock_readl(const volatile void *addr)
 		if (g_hw.fail_intsrc_on_tx_idx == g_hw.tx_attempts)
 			return EXYNOS_DSIM_INTSRC_ABNORMAL_CMD;
 		return EXYNOS_DSIM_INTSRC_PL_EMPTY | EXYNOS_DSIM_INTSRC_PH_EMPTY |
-		       (g_hw.mock_rxfifo_len ? EXYNOS_DSIM_INTSRC_RX_DONE : 0);
+		       (g_hw.mock_rxfifo_len ? EXYNOS_DSIM_INTSRC_RX_DONE : 0) |
+		       (g_hw.mock_frame_done ? EXYNOS_DSIM_INTSRC_FRAME_DONE : 0);
 	}
 
 	return *(u32 *)(g_hw.mmio + off);
@@ -926,6 +949,11 @@ void mock_writel(u32 val, volatile void *addr)
 
 	uintptr_t off = (const u8 *)addr - g_hw.mmio;
 	assert(off + 4 <= sizeof(g_hw.mmio));
+	if (off == EXYNOS_DSIM_INTSRC) {
+		if (val & EXYNOS_DSIM_INTSRC_FRAME_DONE)
+			g_hw.mock_frame_done = false;
+		return;
+	}
 	*(u32 *)(g_hw.mmio + off) = val;
 
 	if (off == EXYNOS_DSIM_CMD_CONFIG) {
@@ -1905,7 +1933,68 @@ int main(void)
 	assert(g_hw.mutex_depth == 0);
 	printf("PASS: #151 stuck PH_SFR still returns -ETIMEDOUT with tx_journal record and LP readback handles 18ms drain\n");
 
-	printf("ALL_TESTS_PASSED (26)\n");
+	/* 27. #225: cleared DECON0 HW_TRIG_EN (0x3060) is restored to 0x3061 on wake and sends >=1 frame before 0x29 */
+	reset_hw();
+	init_bl_dev(&priv, &bd, &dev);
+	panel_model_init();
+	priv.decon_regs = g_hw.mock_decon_mmio;
+	priv.decon_trig_off = 0x30;
+	enable = true;
+	off_mode = DSIM_BL_OFF_KEY_28_10;
+	mask_decon = false;
+	wake_reinit = true;
+	wake_swreset = true;
+	wake_diag_retry = true;
+	bl_sync = true;
+	g_hw.allow_sleep_cmds = true;
+
+	bd.props.power = FB_BLANK_POWERDOWN;
+	assert(exynos_dsim_bl_update_status(&bd) == 0);
+	/* Simulate DECON0 dropping HW_TRIG_EN (0x3061 -> 0x3060) while blanked */
+	g_hw.mock_decon_mmio[0x30 / 4] = 0x00003060U;
+	g_hw.warn_count = 0;
+
+	bd.props.power = FB_BLANK_UNBLANK;
+	bd.props.brightness = 2047;
+	assert(exynos_dsim_bl_update_status(&bd) == 0);
+	assert(g_hw.mock_decon_mmio[0x30 / 4] == 0x00003061U);
+	assert(g_hw.warn_count >= 1);
+	assert(g_hw.panel_frames_before_29 >= 1);
+	assert(g_hw.panel_display_on == true);
+	assert(g_hw.panel_keys == 0);
+	assert(g_hw.mutex_depth == 0);
+	printf("PASS: #225 cleared DECON0 HW_TRIG_EN (0x3060->0x3061) restored and >=1 frame scanned before 0x29\n");
+
+	/* 28. #225 negative control: stalled DECON0 (no FRAME_DONE) warns cleanly at 50ms timeout and still unlocks */
+	reset_hw();
+	init_bl_dev(&priv, &bd, &dev);
+	panel_model_init();
+	priv.decon_regs = g_hw.mock_decon_mmio;
+	priv.decon_trig_off = 0x30;
+	enable = true;
+	off_mode = DSIM_BL_OFF_KEY_28_10;
+	mask_decon = false;
+	wake_reinit = true;
+	wake_swreset = true;
+	wake_diag_retry = true;
+	bl_sync = true;
+	g_hw.block_frame_done = true;
+	g_hw.allow_sleep_cmds = true;
+
+	bd.props.power = FB_BLANK_POWERDOWN;
+	assert(exynos_dsim_bl_update_status(&bd) == 0);
+	g_hw.warn_count = 0;
+	bd.props.power = FB_BLANK_UNBLANK;
+	bd.props.brightness = 1023;
+	assert(exynos_dsim_bl_update_status(&bd) == 0);
+	assert(g_hw.panel_frames_before_29 == 0);
+	assert(g_hw.warn_count == 1);
+	assert(g_hw.mock_decon_mmio[0x30 / 4] == 0x00003061U);
+	assert(g_hw.panel_display_on == true);
+	assert(g_hw.mutex_depth == 0);
+	printf("PASS: #225 stalled DECON0 FRAME_DONE bounded at 50ms with diagnostic warning and clean wake unlock\n");
+
+	printf("ALL_TESTS_PASSED (28)\n");
 	return 0;
 }
 EOF
