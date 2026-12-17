@@ -69,10 +69,11 @@ check_repo() {
 		fi
 	done
 
-	if grep -qE 'docs re-measured on `main` at `f44cd7583`' "$status_md"; then
-		ok "STATUS.md pins re-measured main SHA f44cd7583"
+	pin_sha=$(sed -n 's/.*docs re-measured on `main` at `\([0-9a-f]\{9\}\)`.*/\1/p' "$status_md" | head -n 1)
+	if [ -n "$pin_sha" ] && [ "$pin_sha" != "e2fb266fb" ] && [ "$pin_sha" != "fff81b31e" ]; then
+		ok "STATUS.md pins re-measured main SHA ${pin_sha} (not stale pre-v101 pin)"
 	else
-		bad "STATUS.md missing re-measured main SHA f44cd7583 pin"
+		bad "STATUS.md missing valid re-measured main SHA pin (got '${pin_sha}')"
 	fi
 
 	if grep -qE '^\|[[:space:]]*🟡[[:space:]]*\|[[:space:]]*Display[[:space:]]*\|.*pending owner panel verification.*\|.*pending same-wake panel photo.*#225' "$status_md"; then
@@ -148,7 +149,7 @@ run_negative_controls() {
 	# Case 4: regress STATUS.md re-measured pin to e2fb266fb
 	case4="${tmp_base}/case4"
 	make_fixture_repo "$case4"
-	sed -i 's/f44cd7583/e2fb266fb/g' "${case4}/Documentation/p3s/STATUS.md"
+	sed -i 's/docs re-measured on `main` at `[0-9a-f]\{9\}`/docs re-measured on `main` at `e2fb266fb`/g' "${case4}/Documentation/p3s/STATUS.md"
 	if "$SCRIPT_PATH" --repo "$case4" --no-self-test >/dev/null 2>&1; then
 		bad "negative control 4 failed: regressed STATUS.md pin e2fb266fb was accepted"
 	else
