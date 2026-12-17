@@ -72,6 +72,7 @@ jobs:
             test-camera-audit.sh
             test-ci-coverage.sh
             test-cold-boot-audit.sh
+            test-cpboot.sh
             test-cpufreq-audit.sh
             test-data-root.sh
             test-deploy-omnipha-debs.sh
