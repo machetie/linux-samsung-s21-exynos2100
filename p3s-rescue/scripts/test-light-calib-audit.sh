@@ -127,6 +127,18 @@ check_repo() {
 	else
 		bad "status-details.md Light sensor (rear) row incomplete for #211"
 	fi
+
+	if [ -n "$light_detail" ] && \
+		printf '%s\n' "$light_detail" | grep -q 'v101' && \
+		printf '%s\n' "$light_detail" | grep -q '6c6005fe6' && \
+		printf '%s\n' "$light_detail" | grep -q '2026-12-17T10:28:06Z' && \
+		printf '%s\n' "$light_detail" | grep -q 'db0acc01-6f68-4563-b5da-812b2bca494c' && \
+		printf '%s\n' "$light_detail" | grep -q 'sensor working, fixed-coefficient lux math and calibration limit unchanged' && \
+		grep -qE '^\|[[:space:]]*2026-12-17[[:space:]]*\|.*6c6005fe6.*#211.*2026-12-17T10:28:06Z.*sensor working, fixed-coefficient lux math and calibration limit unchanged' "$details_md"; then
+		ok "status-details.md documents #211 v101 live recheck (6c6005fe6, 2026-12-17T10:28:06Z)"
+	else
+		bad "status-details.md Light sensor row or Sources by date missing #211 v101 recheck marker or timestamp"
+	fi
 }
 
 make_fixture_repo() {
@@ -195,6 +207,16 @@ run_negative_controls() {
 		bad "negative control 5 failed: cleared Calibration reference Open cell in STATUS.md was accepted"
 	else
 		ok "negative control 5 rejected premature clearing of Calibration reference Open cell"
+	fi
+
+	# Case 6: status-details.md drops v101 live recheck marker / timestamp
+	case6="${tmp_base}/case6"
+	make_fixture_repo "$case6"
+	sed -i 's/2026-12-17T10:28:06Z/0000-00-00T00:00:00Z/g; s/sensor working, fixed-coefficient lux math and calibration limit unchanged/removed/g' "${case6}/Documentation/p3s/status-details.md"
+	if "$SCRIPT_PATH" --repo "$case6" --no-self-test >/dev/null 2>&1; then
+		bad "negative control 6 failed: missing v101 recheck marker was accepted"
+	else
+		ok "negative control 6 rejected missing v101 recheck marker"
 	fi
 
 	rm -rf -- "$tmp_base"
