@@ -68,6 +68,25 @@ except subprocess.CalledProcessError:
     print(f"FAIL: cannot resolve git ref '{main_ref}' in {repo_dir}", file=sys.stderr)
     sys.exit(1)
 
+# On PR merge previews (e.g. GitHub Actions pull_request HEAD), main_ref is a
+# synthetic merge of origin/main and the PR head. Diffing pinned..main_ref would
+# pull in the PR's own drivers/arch changes and reject valid 'older than main'
+# pins even when main itself has no drivers/arch or non-test script delta.
+# Resolve the main-side tip via merge-base(origin/main, main_ref) when possible,
+# or parent 1 of a 2-parent merge commit when origin/main is absent.
+main_side_ref = main_ref
+if git_rc("rev-parse", "--verify", "-q", "origin/main") == 0:
+    try:
+        main_side_ref = git_out("merge-base", "origin/main", main_ref)
+    except subprocess.CalledProcessError:
+        main_side_ref = main_ref
+elif git_rc("rev-parse", "--verify", "-q", f"{main_ref}^2") == 0:
+    try:
+        main_side_ref = git_out("rev-parse", f"{main_ref}^1")
+    except subprocess.CalledProcessError:
+        main_side_ref = main_ref
+main_side_head = git_out("rev-parse", "--short=9", main_side_ref)
+
 passes = 0
 fails = 0
 skips = 0
@@ -141,11 +160,13 @@ for rel in DOC_FILES:
                 if pinned == main_head:
                     ok(f"{rel}:{lineno}: pinned main SHA {pinned} matches {main_ref} ({main_head})")
                 elif OLDER_NOTE_RE.search(line):
-                    if git_rc("diff", "--quiet", f"{pinned}..{main_ref}", "--", "drivers/", "arch/") != 0:
-                        bad(f"{rel}:{lineno}: pinned main SHA {pinned} has 'older than main' note but drivers/ or arch/ changed before {main_head}")
+                    diff_target = main_side_ref if git_rc("merge-base", "--is-ancestor", pinned, main_side_ref) == 0 else main_ref
+                    diff_head = main_side_head if diff_target == main_side_ref else main_head
+                    if git_rc("diff", "--quiet", f"{pinned}..{diff_target}", "--", "drivers/", "arch/") != 0:
+                        bad(f"{rel}:{lineno}: pinned main SHA {pinned} has 'older than main' note but drivers/ or arch/ changed before {diff_head}")
                     elif DOCS_ONLY_CLAIM_RE.search(line):
                         changed_scripts = [
-                            p for p in git_out("diff", "--name-only", f"{pinned}..{main_ref}", "--", "p3s-rescue/scripts/").splitlines()
+                            p for p in git_out("diff", "--name-only", f"{pinned}..{diff_target}", "--", "p3s-rescue/scripts/").splitlines()
                             if p.strip()
                         ]
                         non_test_scripts = [
@@ -155,12 +176,12 @@ for rel in DOC_FILES:
                         if non_test_scripts:
                             bad(
                                 f"{rel}:{lineno}: pinned main SHA {pinned} claims 'docs/host-test only since' "
-                                f"but runtime/recipe script(s) changed before {main_head}: {', '.join(non_test_scripts)}"
+                                f"but runtime/recipe script(s) changed before {diff_head}: {', '.join(non_test_scripts)}"
                             )
                         else:
-                            ok(f"{rel}:{lineno}: pinned main SHA {pinned} has explicit 'older than main' + valid 'docs/host-test only since' note vs {main_head} (drivers/arch/non-test scripts unchanged)")
+                            ok(f"{rel}:{lineno}: pinned main SHA {pinned} has explicit 'older than main' + valid 'docs/host-test only since' note vs {diff_head} (drivers/arch/non-test scripts unchanged)")
                     else:
-                        ok(f"{rel}:{lineno}: pinned main SHA {pinned} has explicit 'older than main' note vs {main_head} (drivers/arch unchanged)")
+                        ok(f"{rel}:{lineno}: pinned main SHA {pinned} has explicit 'older than main' note vs {diff_head} (drivers/arch unchanged)")
                 else:
                     bad(f"{rel}:{lineno}: pinned main SHA {pinned} differs from {main_ref} ({main_head}) without an explicit 'older than main' note")
 

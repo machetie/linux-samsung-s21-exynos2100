@@ -77,6 +77,7 @@ jobs:
             test-deploy-omnipha-debs.sh
             test-deploy-omnipha.sh
             test-display-audit.sh
+            test-docs-consistency-audit.sh
             test-dropbear-emergency.sh
             test-exynos-acpm-tmu.sh
             test-exynos-dsim-bl.sh
