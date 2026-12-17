@@ -13,7 +13,7 @@
 
 ✅ works · 🟡 partial or opt-in · ⚪ not measured · 🔴 not working
 
-Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build `v103` (`main` `4e96a5b7b`, `#247`/`#248` flashed `2026-12-17T18:46Z`, `boot.img`/readback sha256 `d6b6ddca...d448`, `7.3.0-p3s-rescue #1 SMP PREEMPT 1797529990`, power-off [#244](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/244) owner test PASS `2026-12-17T19:33Z` on `v103`; prior `v102` flashed `2026-12-17T15:34Z` owner test failed), docs re-measured on `main` at `3314d6d79` (newest measurement row `#244`/`#221`/`#143` `v103` cold-boot/RTC cycle; older than `main` HEAD; docs/host-test only since, 2026-12-17). Results do not transfer to other units or models.
+Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build `v103` (`main` `4e96a5b7b`, `#247`/`#248` flashed `2026-12-17T18:46Z`, `boot.img`/readback sha256 `d6b6ddca...d448`, `7.3.0-p3s-rescue #1 SMP PREEMPT 1797529990`, power-off [#244](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/244) owner test PASS `2026-12-17T19:33Z` on `v103`; prior `v102` flashed `2026-12-17T15:34Z` owner test failed), docs re-measured on `main` at `0b1ead97b` (newest measurement row `#188` `v103` volume-keys recheck; older than `main` HEAD; docs/host-test only since, 2026-12-17). Results do not transfer to other units or models.
 
 ## 🧱 Core
 

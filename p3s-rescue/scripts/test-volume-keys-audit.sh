@@ -6,13 +6,14 @@
 #   1. Documentation/p3s/STATUS.md keeps Volume keys at ⚪ with gpio-keys/event2
 #      and an Open cell linking #188.
 #   2. Documentation/p3s/status-details.md documents #188 (including the
-#      2026-12-16T08:46:33Z and 2026-12-16T21:54:36Z live checks and DTBO/pinctrl
-#      audit).
+#      2026-12-16T08:46:33Z, 2026-12-16T21:54:36Z, and 2026-12-17T21:30:23Z
+#      v103 live checks plus DTBO/pinctrl audit and Sources by date row).
 #   3. arch/arm64/boot/dts/exynos/exynos2100-p3s.dts preserves gpio-keys wiring
 #      for KEY_VOLUMEDOWN (gpa0-4) and KEY_VOLUMEUP (gpa0-3).
 #   4. Negative controls on temporary copies reject missing #188 link in
-#      STATUS.md, premature STATUS.md promotion away from ⚪, and missing #188
-#      evidence in status-details.md.
+#      STATUS.md, premature STATUS.md promotion away from ⚪, missing #188
+#      evidence in status-details.md, and missing 2026-12-17 v103 recheck
+#      markers in status-details.md.
 #
 # Usage:
 #   p3s-rescue/scripts/test-volume-keys-audit.sh [--repo DIR] [--no-self-test]
@@ -90,6 +91,21 @@ check_repo() {
 		bad "status-details.md Volume keys entry missing #188, 08:46Z, or 21:54Z audit evidence"
 	fi
 
+	src_row=$(grep -E '^\|[[:space:]]*2026-12-17[[:space:]]*\|.*v103.*0b1ead97b.*#188' "$details_md" || true)
+	if [ -n "$vol_detail" ] && \
+		printf '%s\n' "$vol_detail" | grep -q '0b1ead97b' && \
+		printf '%s\n' "$vol_detail" | grep -q '2026-12-17T21:30:23Z' && \
+		printf '%s\n' "$vol_detail" | grep -q '52bbb5e0-2c43-4fce-a00d-48da5024ff5f' && \
+		printf '%s\n' "$vol_detail" | grep -q 'hardware press still required' && \
+		[ -n "$src_row" ] && \
+		printf '%s\n' "$src_row" | grep -q '2026-12-17T21:30:23Z' && \
+		printf '%s\n' "$src_row" | grep -q '52bbb5e0-2c43-4fce-a00d-48da5024ff5f' && \
+		printf '%s\n' "$src_row" | grep -q 'hardware press still required'; then
+		ok "status-details.md documents #188 v103 live recheck (0b1ead97b, 2026-12-17T21:30:23Z)"
+	else
+		bad "status-details.md Volume keys row or Sources by date missing #188 v103 recheck marker or timestamp"
+	fi
+
 	if grep -q 'compatible = "gpio-keys";' "$dts" && \
 		grep -q 'gpios = <&gpa0 4 GPIO_ACTIVE_LOW>;' "$dts" && \
 		grep -q 'gpios = <&gpa0 3 GPIO_ACTIVE_LOW>;' "$dts"; then
@@ -141,6 +157,16 @@ run_negative_controls() {
 		bad "negative control 3 failed: missing #188 evidence in status-details.md was accepted"
 	else
 		ok "negative control 3 rejected missing #188 evidence in status-details.md"
+	fi
+
+	# Case 4: drop v103 live recheck marker / timestamp from status-details.md
+	case4="${tmp_base}/case4"
+	make_fixture_repo "$case4"
+	sed -i 's/2026-12-17T21:30:23Z/0000-00-00T00:00:00Z/g; s/hardware press still required/removed/g' "${case4}/Documentation/p3s/status-details.md"
+	if "$SCRIPT_PATH" --repo "$case4" --no-self-test >/dev/null 2>&1; then
+		bad "negative control 4 failed: missing v103 recheck marker was accepted"
+	else
+		ok "negative control 4 rejected missing v103 recheck marker"
 	fi
 
 	rm -rf -- "$tmp_base"
