@@ -35,6 +35,7 @@
 #include "exynos-acpm-tmu.h"
 
 #define ACPM_PROTOCOL_SEQNUM		GENMASK(21, 16)
+#define ACPM_PM_CMD_ENTER_WFI		BIT(22)
 
 #define ACPM_POLL_TIMEOUT_US		(100 * USEC_PER_MSEC)
 #define ACPM_TX_TIMEOUT_US		500000
@@ -454,19 +455,13 @@ static int acpm_wait_for_message_response(struct acpm_chan *achan,
 	return acpm_dequeue_by_polling(achan, xfer);
 }
 
-/**
- * acpm_do_xfer() - do one transfer.
- * @handle:	pointer to the acpm handle.
- * @xfer:	transfer to initiate and wait for response.
- *
- * Return: 0 on success, -errno otherwise.
- */
-int acpm_do_xfer(struct acpm_handle *handle, const struct acpm_xfer *xfer)
+static int acpm_do_xfer_raw(struct acpm_handle *handle,
+			    const struct acpm_xfer *xfer, bool wait_rx)
 {
 	struct acpm_info *acpm = handle_to_acpm_info(handle);
 	struct exynos_mbox_msg msg;
 	struct acpm_chan *achan;
-	u32 idx, tx_front;
+	u32 idx, tx_front, seqnum;
 	int ret;
 
 	if (xfer->acpm_chan_id >= acpm->num_chans)
@@ -499,6 +494,8 @@ int acpm_do_xfer(struct acpm_handle *handle, const struct acpm_xfer *xfer)
 		if (ret)
 			return ret;
 
+		seqnum = FIELD_GET(ACPM_PROTOCOL_SEQNUM, xfer->txd[0]);
+
 		/* Write TX command. */
 		__iowrite32_copy(achan->tx.base + achan->mlen * tx_front,
 				 xfer->txd, xfer->txcnt);
@@ -507,13 +504,44 @@ int acpm_do_xfer(struct acpm_handle *handle, const struct acpm_xfer *xfer)
 		writel(idx, achan->tx.front);
 
 		ret = mbox_send_message(achan->chan, (void *)&msg);
-		if (ret < 0)
+		if (ret < 0) {
+			if (seqnum)
+				clear_bit_unlock(seqnum - 1, achan->bitmap_seqnum);
 			return ret;
+		}
 
 		mbox_client_txdone(achan->chan, 0);
+
+		if (!wait_rx) {
+			if (seqnum)
+				clear_bit_unlock(seqnum - 1, achan->bitmap_seqnum);
+			return 0;
+		}
 	}
 
 	return acpm_wait_for_message_response(achan, xfer);
+}
+
+/**
+ * acpm_do_xfer() - do one transfer.
+ * @handle:	pointer to the acpm handle.
+ * @xfer:	transfer to initiate and wait for response.
+ *
+ * Return: 0 on success, -errno otherwise.
+ */
+int acpm_do_xfer(struct acpm_handle *handle, const struct acpm_xfer *xfer)
+{
+	return acpm_do_xfer_raw(handle, xfer, true);
+}
+
+static int acpm_pm_enter_wfi(struct acpm_handle *handle,
+			     unsigned int acpm_chan_id)
+{
+	u32 cmd[4] = { ACPM_PM_CMD_ENTER_WFI, 0, 0, 0 };
+	struct acpm_xfer xfer;
+
+	acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), acpm_chan_id, false);
+	return acpm_do_xfer_raw(handle, &xfer, false);
 }
 
 /**
@@ -697,6 +725,10 @@ static const struct acpm_ops exynos_acpm_driver_ops = {
 		.clear_tz_irq = acpm_tmu_clear_tz_irq,
 		.suspend = acpm_tmu_suspend,
 		.resume = acpm_tmu_resume,
+	},
+
+	.pm = {
+		.enter_wfi = acpm_pm_enter_wfi,
 	},
 };
 

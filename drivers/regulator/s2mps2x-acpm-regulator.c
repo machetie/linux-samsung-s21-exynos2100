@@ -19,24 +19,58 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/delay.h>
 #include <linux/firmware/samsung/exynos-acpm-protocol.h>
+#include <linux/mfd/syscon.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/reboot.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
 #include <linux/regulator/of_regulator.h>
 
-#define S2MPS2X_ACPM_TYPE_PMIC	1
-#define S2MPS2X_ENABLE_MASK	GENMASK(7, 6)
-#define S2MPS2X_OPMODE_OFF	0x0
-#define S2MPS2X_OPMODE_SUSPEND	0x1
-#define S2MPS2X_OPMODE_LOWPOWER	0x2
-#define S2MPS2X_OPMODE_ON	0x3
-#define S2MPS2X_ENABLE_ON	FIELD_PREP(S2MPS2X_ENABLE_MASK, S2MPS2X_OPMODE_ON)
-#define S2MPS2X_VSEL_MASK	GENMASK(5, 0)
+#define S2MPS2X_ACPM_TYPE_COMMON	0
+#define S2MPS2X_ACPM_TYPE_PMIC		1
+#define S2MPS2X_ENABLE_MASK		GENMASK(7, 6)
+#define S2MPS2X_OPMODE_OFF		0x0
+#define S2MPS2X_OPMODE_SUSPEND		0x1
+#define S2MPS2X_OPMODE_LOWPOWER		0x2
+#define S2MPS2X_OPMODE_ON		0x3
+#define S2MPS2X_ENABLE_ON		FIELD_PREP(S2MPS2X_ENABLE_MASK, S2MPS2X_OPMODE_ON)
+#define S2MPS2X_VSEL_MASK		GENMASK(5, 0)
+
+/* S2MPS23 common block (type 0) */
+#define S2MPS23_COMMON_REG_PMICID	0x0d
+#define S2MPS23_PMIC_REV_MASK		GENMASK(3, 0)
+
+/* S2MPS23 PMIC power-off sequence registers (type 1, EVT1+) */
+#define S2MPS23_PMIC_REG_0X15		0x15
+#define S2MPS23_PMIC_REG_0X17		0x17
+#define S2MPS23_PMIC_REG_0X1B		0x1b
+#define S2MPS23_PMIC_REG_0XBB		0xbb
+#define S2MPS23_PMIC_REG_0XBC		0xbc
+#define S2MPS23_PMIC_REG_0XBD		0xbd
+#define S2MPS23_PMIC_REG_0XBE		0xbe
+#define S2MPS23_PMIC_REG_0XD8		0xd8
+
+#define S2MPS23_PMIC_0X15_MASK		GENMASK(4, 0)
+#define S2MPS23_PMIC_0X15_VAL		BIT(4)
+#define S2MPS23_PMIC_0X17_GUARD		BIT(4)
+#define S2MPS23_PMIC_0X17_VAL		BIT(5)
+#define S2MPS23_PMIC_INST_ACOK_EN	BIT(2)
+#define S2MPS23_PMIC_0XD8_VAL		BIT(2)
+
+/* Exynos 2100 PMU registers for power-off handshake */
+#define EXYNOS2100_PMU_PS_HOLD_CTRL	0x030c
+#define EXYNOS2100_PMU_PS_HOLD_EN	BIT(8)
+#define EXYNOS2100_PMU_NPU_PWR_STAT	0x0a10
+#define EXYNOS2100_PMU_NPU_STAT_DONE	BIT(22)
+#define EXYNOS2100_PMU_NPU_PWR_CTRL	0x3b20
+#define EXYNOS2100_PMU_NPU_CTRL_BIT	BIT(13)
+#define EXYNOS2100_PMU_NPU_POLL_TRIES	1000
 
 struct s2mps2x_ldo {
 	const char *name;
@@ -52,15 +86,22 @@ struct s2mps2x_group {
 struct s2mps2x_variant {
 	u8 speedy;
 	unsigned int acpm_chan;
+	unsigned int wfi_chan;
+	bool has_power_off;
 	const struct s2mps2x_ldo *ldos;
 	unsigned int num_ldos;
 	const struct s2mps2x_group *groups;	/* [1..4] */
 };
 
 struct s2mps2x_ctx {
+	struct device *dev;
 	struct acpm_handle *acpm;
+	struct regmap *regmap;
+	struct regmap *pmu;
 	const struct s2mps2x_variant *var;
 	u8 *opmode;
+	u8 pmic_rev;
+	unsigned int wfi_chan;
 };
 
 static int s2mps2x_reg_read(void *context, unsigned int reg, unsigned int *val)
@@ -248,6 +289,8 @@ static const struct s2mps2x_ldo s2mps24_ldos[] = {
 static const struct s2mps2x_variant s2mps23_variant = {
 	.speedy = 0,
 	.acpm_chan = 2,
+	.wfi_chan = 4,
+	.has_power_off = true,
 	.ldos = s2mps23_ldos,
 	.num_ldos = ARRAY_SIZE(s2mps23_ldos),
 	.groups = s2mps23_groups,
@@ -256,9 +299,178 @@ static const struct s2mps2x_variant s2mps23_variant = {
 static const struct s2mps2x_variant s2mps24_variant = {
 	.speedy = 1,
 	.acpm_chan = 2,
+	.has_power_off = false,
 	.ldos = s2mps24_ldos,
 	.num_ldos = ARRAY_SIZE(s2mps24_ldos),
 };
+
+static int s2mps23_power_off_seq_wa(struct s2mps2x_ctx *ctx)
+{
+	unsigned int val = 0;
+	int ret;
+
+	if (!ctx->pmic_rev)
+		return 0;
+
+	ret = regmap_read(ctx->regmap, S2MPS23_PMIC_REG_0X17, &val);
+	if (ret) {
+		dev_err(ctx->dev, "failed to read PMIC reg 0x17: %d\n", ret);
+		return ret;
+	}
+
+	if (!(val & S2MPS23_PMIC_0X17_GUARD)) {
+		ret = regmap_update_bits(ctx->regmap, S2MPS23_PMIC_REG_0X15,
+					 S2MPS23_PMIC_0X15_MASK,
+					 S2MPS23_PMIC_0X15_VAL);
+		if (ret)
+			return ret;
+
+		ret = regmap_update_bits(ctx->regmap, S2MPS23_PMIC_REG_0X17,
+					 S2MPS23_PMIC_0X17_VAL,
+					 S2MPS23_PMIC_0X17_VAL);
+		if (ret)
+			return ret;
+
+		ret = regmap_update_bits(ctx->regmap, S2MPS23_PMIC_REG_0XD8,
+					 S2MPS23_PMIC_0XD8_VAL,
+					 S2MPS23_PMIC_0XD8_VAL);
+		if (ret)
+			return ret;
+	}
+
+	ret = regmap_write(ctx->regmap, S2MPS23_PMIC_REG_0XBB, 0x81);
+	if (ret)
+		return ret;
+	ret = regmap_write(ctx->regmap, S2MPS23_PMIC_REG_0XBC, 0x00);
+	if (ret)
+		return ret;
+	ret = regmap_write(ctx->regmap, S2MPS23_PMIC_REG_0XBD, 0xa0);
+	if (ret)
+		return ret;
+	ret = regmap_write(ctx->regmap, S2MPS23_PMIC_REG_0XBE, 0x50);
+	if (ret)
+		return ret;
+
+	mdelay(50);
+	return 0;
+}
+
+static int s2mps2x_power_off_prepare(struct sys_off_data *off_data)
+{
+	struct s2mps2x_ctx *ctx = off_data->cb_data;
+	int ret;
+
+	ret = s2mps23_power_off_seq_wa(ctx);
+	if (ret)
+		dev_err(ctx->dev, "power-off seq WA failed: %d\n", ret);
+
+	if (ctx->acpm->ops->pm.enter_wfi) {
+		ret = ctx->acpm->ops->pm.enter_wfi(ctx->acpm, ctx->wfi_chan);
+		if (ret)
+			dev_err(ctx->dev, "ACPM enter_wfi failed: %d\n", ret);
+	}
+
+	return NOTIFY_OK;
+}
+
+static int s2mps2x_power_off(struct sys_off_data *off_data)
+{
+	struct s2mps2x_ctx *ctx = off_data->cb_data;
+	unsigned int val = 0;
+	unsigned int i;
+	int ret;
+
+	regmap_update_bits(ctx->pmu, EXYNOS2100_PMU_NPU_PWR_CTRL,
+			   EXYNOS2100_PMU_NPU_CTRL_BIT,
+			   EXYNOS2100_PMU_NPU_CTRL_BIT);
+
+	for (i = 0; i < EXYNOS2100_PMU_NPU_POLL_TRIES; i++) {
+		ret = regmap_read(ctx->pmu, EXYNOS2100_PMU_NPU_PWR_STAT, &val);
+		if (!ret && (val & EXYNOS2100_PMU_NPU_STAT_DONE))
+			break;
+		udelay(50);
+	}
+
+	udelay(200);
+
+	regmap_update_bits(ctx->pmu, EXYNOS2100_PMU_PS_HOLD_CTRL,
+			   EXYNOS2100_PMU_PS_HOLD_EN, 0);
+
+	mdelay(1000);
+	pr_emerg("s2mps2x: unable to power off system\n");
+
+	return NOTIFY_DONE;
+}
+
+static int s2mps2x_init_poweroff(struct platform_device *pdev,
+				 struct s2mps2x_ctx *ctx)
+{
+	struct device *dev = &pdev->dev;
+	struct regmap *pmu;
+	u32 wfi_chan;
+	u8 pmic_id = 0;
+	int ret;
+
+	if (!ctx->var->has_power_off)
+		return 0;
+
+	pmu = syscon_regmap_lookup_by_phandle(dev->of_node, "samsung,pmu");
+	if (IS_ERR(pmu)) {
+		ret = PTR_ERR(pmu);
+		if (ret == -ENODEV)
+			return 0;
+		return dev_err_probe(dev, ret, "failed to get PMU syscon\n");
+	}
+	ctx->pmu = pmu;
+
+	wfi_chan = ctx->var->wfi_chan;
+	of_property_read_u32(dev->of_node, "samsung,acpm-wfi-channel", &wfi_chan);
+	ctx->wfi_chan = wfi_chan;
+
+	ret = ctx->acpm->ops->pmic.read_reg(ctx->acpm, ctx->var->acpm_chan,
+					    S2MPS2X_ACPM_TYPE_COMMON,
+					    S2MPS23_COMMON_REG_PMICID,
+					    ctx->var->speedy, &pmic_id);
+	if (ret)
+		dev_warn(dev, "failed to read PMIC ID (%d); power-off WA skipped\n",
+			 ret);
+	else
+		ctx->pmic_rev = pmic_id & S2MPS23_PMIC_REV_MASK;
+
+	ret = devm_register_sys_off_handler(dev, SYS_OFF_MODE_POWER_OFF_PREPARE,
+					    SYS_OFF_PRIO_DEFAULT,
+					    s2mps2x_power_off_prepare, ctx);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "failed to register power-off prepare handler\n");
+
+	ret = devm_register_sys_off_handler(dev, SYS_OFF_MODE_POWER_OFF,
+					    SYS_OFF_PRIO_HIGH,
+					    s2mps2x_power_off, ctx);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "failed to register power-off handler\n");
+
+	return 0;
+}
+
+static void s2mps2x_shutdown(struct platform_device *pdev)
+{
+	struct s2mps2x_ctx *ctx = platform_get_drvdata(pdev);
+	int ret;
+
+	if (!ctx || !ctx->var->has_power_off || !ctx->pmic_rev)
+		return;
+
+	if (system_state != SYSTEM_POWER_OFF)
+		return;
+
+	ret = regmap_update_bits(ctx->regmap, S2MPS23_PMIC_REG_0X1B,
+				 S2MPS23_PMIC_INST_ACOK_EN,
+				 S2MPS23_PMIC_INST_ACOK_EN);
+	if (ret)
+		dev_err(ctx->dev, "failed to set INST_ACOK_EN: %d\n", ret);
+}
 
 static int s2mps2x_probe(struct platform_device *pdev)
 {
@@ -269,10 +481,12 @@ static int s2mps2x_probe(struct platform_device *pdev)
 	struct s2mps2x_ctx *ctx;
 	struct regmap *regmap;
 	unsigned int i;
+	int ret;
 
 	ctx = devm_kzalloc(dev, sizeof(*ctx), GFP_KERNEL);
 	if (!ctx)
 		return -ENOMEM;
+	ctx->dev = dev;
 	ctx->var = var;
 	ctx->opmode = devm_kcalloc(dev, var->num_ldos, sizeof(*ctx->opmode),
 				   GFP_KERNEL);
@@ -286,6 +500,8 @@ static int s2mps2x_probe(struct platform_device *pdev)
 	regmap = devm_regmap_init(dev, NULL, ctx, &s2mps2x_regmap_config);
 	if (IS_ERR(regmap))
 		return dev_err_probe(dev, PTR_ERR(regmap), "regmap init failed\n");
+	ctx->regmap = regmap;
+	platform_set_drvdata(pdev, ctx);
 	cfg.regmap = regmap;
 	cfg.driver_data = ctx;
 
@@ -329,6 +545,10 @@ static int s2mps2x_probe(struct platform_device *pdev)
 					     "failed to register %s\n", d->name);
 	}
 
+	ret = s2mps2x_init_poweroff(pdev, ctx);
+	if (ret)
+		return ret;
+
 	return devm_of_platform_populate(dev);
 }
 
@@ -346,6 +566,7 @@ static struct platform_driver s2mps2x_driver = {
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = s2mps2x_probe,
+	.shutdown = s2mps2x_shutdown,
 };
 module_platform_driver(s2mps2x_driver);
 

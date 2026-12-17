@@ -191,6 +191,8 @@
 
 			main_pmic: pmic-main {
 				compatible = "samsung,s2mps23-acpm-regulator";
+				samsung,pmu = <&pmu_system_controller>;
+				samsung,acpm-wfi-channel = <4>;
 
 				regulators {
 				};

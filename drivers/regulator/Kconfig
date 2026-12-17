@@ -1463,6 +1463,7 @@ config REGULATOR_S2MPA01
 config REGULATOR_S2MPS2X_ACPM
 	tristate "Samsung S2MPS23/S2MPS24 regulators via Exynos ACPM"
 	depends on EXYNOS_ACPM_PROTOCOL
+	select MFD_SYSCON
 	select REGMAP
 	help
 	  LDO regulators of the S2MPS23/S2MPS24 PMICs on Exynos 2100 boards,
