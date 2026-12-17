@@ -13,13 +13,13 @@
 
 ✅ works · 🟡 partial or opt-in · ⚪ not measured · 🔴 not working
 
-Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build `v102` (`d1cccb9f8`, `#244` power-off fix flashed to `boot` pending owner test; live pre-reboot `v101` `4344e7a28`), docs re-measured on `main` at `d1cccb9f8` (newest measurement row `#225` v101 wake soak; older than `main` HEAD; docs-only since, 2026-12-17). Results do not transfer to other units or models.
+Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build `v101` (`4344e7a28`; `v102` `#244` owner test failed, nothing new deployed), docs re-measured on `main` at `f54d5600b` (newest measurement row `#225` v101 wake soak; older than `main` HEAD; docs-only since, 2026-12-17). Results do not transfer to other units or models.
 
 ## 🧱 Core
 
 | | Area | State | Open |
 |---|---|---|---|
-| ✅ | Boot, storage | Boots Debian from `userdata`; 3 warm boots, UFS read/write stress passed | Cold boot (power cycle, [#221](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/221)); power-off ([#244](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/244), `v102` flashed, pending owner test) |
+| ✅ | Boot, storage | Boots Debian from `userdata`; 3 warm boots, UFS read/write stress passed | Cold boot (power cycle, [#221](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/221)); power-off ([#244](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/244), `v102` owner test failed, diagnostics merged, nothing new deployed) |
 | ✅ | USB, SSH | NCM and RNDIS gadget, key-only SSH; `dwc3` role switch (`device`↔`host`) & `max77705` Type-C/PD sink measured | Host-mode device enumeration, PD contract renegotiation ([#217](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/217)) |
 | ✅ | Battery, charger | Fuel gauge 99 % (Full), 4.38 V, 29.6 °C; charger online | Unplugged behaviour (battery-only discharge, charger detach/re-attach, PD renegotiation, [#223](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/223)) |
 | ✅ | Power key | Wake from blank measured | |
