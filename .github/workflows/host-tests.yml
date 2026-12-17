@@ -77,6 +77,7 @@ jobs:
             test-deploy-omnipha-debs.sh
             test-deploy-omnipha.sh
             test-display-audit.sh
+            test-docs-consistency-audit.sh
             test-dropbear-emergency.sh
             test-exynos-acpm-tmu.sh
             test-exynos-dsim-bl.sh
@@ -101,6 +102,7 @@ jobs:
             test-rootfs-drift.sh
             test-rootfs-systemd-units.sh
             test-s2mps23-rtc.sh
+            test-s2mps2x-sys-off.sh
             test-simpledrm-panel.sh
             test-thermal-cooling.sh
             test-touch-accept.sh

@@ -51,10 +51,15 @@ struct acpm_tmu_ops {
 	int (*resume)(struct acpm_handle *handle, unsigned int acpm_chan_id);
 };
 
+struct acpm_pm_ops {
+	int (*enter_wfi)(struct acpm_handle *handle, unsigned int acpm_chan_id);
+};
+
 struct acpm_ops {
 	struct acpm_dvfs_ops dvfs;
 	struct acpm_pmic_ops pmic;
 	struct acpm_tmu_ops tmu;
+	struct acpm_pm_ops pm;
 };
 
 /**
