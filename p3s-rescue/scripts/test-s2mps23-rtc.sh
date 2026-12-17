@@ -122,6 +122,13 @@ mock_dev_printk(const struct device *dev, const char *fmt, ...)
 }
 #define dev_warn(dev, fmt, ...) mock_dev_printk((dev), (fmt), ##__VA_ARGS__)
 #define dev_info(dev, fmt, ...) mock_dev_printk((dev), (fmt), ##__VA_ARGS__)
+#define dev_err(dev, fmt, ...) mock_dev_printk((dev), (fmt), ##__VA_ARGS__)
+static inline __attribute__((format(printf, 1, 2))) void
+mock_pr_printk(const char *fmt, ...)
+{
+	(void)fmt;
+}
+#define pr_emerg(fmt, ...) mock_pr_printk((fmt), ##__VA_ARGS__)
 static inline int dev_err_probe(const struct device *dev, int err,
 				const char *fmt, ...)
 {
@@ -142,8 +149,13 @@ static inline void platform_set_drvdata(struct platform_device *pdev,
 {
 	dev_set_drvdata(&pdev->dev, data);
 }
+static inline void *platform_get_drvdata(const struct platform_device *pdev)
+{
+	return dev_get_drvdata(&pdev->dev);
+}
 struct platform_driver {
 	int (*probe)(struct platform_device *);
+	void (*shutdown)(struct platform_device *);
 	struct {
 		const char *name;
 		const struct of_device_id *of_match_table;
@@ -151,6 +163,18 @@ struct platform_driver {
 };
 #define module_platform_driver(drv) \
 	struct platform_driver *test_exported_driver = &(drv)
+EOF
+
+cat > "${INC_DIR}/linux/reboot.h" <<'EOF'
+#pragma once
+enum system_states {
+	SYSTEM_BOOTING,
+	SYSTEM_RUNNING,
+	SYSTEM_HALT,
+	SYSTEM_POWER_OFF,
+	SYSTEM_RESTART,
+};
+extern enum system_states system_state;
 EOF
 
 cat > "${INC_DIR}/linux/module.h" <<'EOF'
@@ -213,6 +237,8 @@ cat > "${TMPDIR_HOST}/test_rtc.c" <<'EOF'
 #include <string.h>
 
 #include "rtc-s2mps23-acpm.c"
+
+enum system_states system_state = SYSTEM_RUNNING;
 
 extern struct platform_driver *test_exported_driver;
 
@@ -599,11 +625,56 @@ static void test_probe_and_ops(void)
 	assert(mock_rtc_dev.ops->set_time(&pdev.dev, &tm) == -EIO);
 }
 
+static void test_shutdown_wtsr_smpl(void)
+{
+	struct platform_device pdev;
+	struct device pmic_dev, acpm_dev;
+	struct device_node pmic_np, acpm_np;
+	struct tm;
+
+	/* 1. SYSTEM_POWER_OFF clears WTSR/SMPL bits [7:6] preserving lower bits */
+	reset_hw();
+	system_state = SYSTEM_RUNNING;
+	init_pdev_hierarchy(&pdev, &pmic_dev, &acpm_dev, &pmic_np, &acpm_np);
+	pmic_regs[S2MPS23_RTC_REG_CTRL] = S2MPS23_RTC_MODEL24_MASK;
+	pmic_regs[S2MPS23_RTC_REG_WTSR_SMPL] = 0xd3;
+	assert(test_exported_driver->probe(&pdev) == 0);
+	assert(write_log_cnt == 0);
+
+	pmic_write_forbidden[S2MPS23_RTC_REG_WTSR_SMPL] = false;
+	system_state = SYSTEM_POWER_OFF;
+	test_exported_driver->shutdown(&pdev);
+	assert(pmic_regs[S2MPS23_RTC_REG_WTSR_SMPL] == 0x13);
+	assert(write_log_cnt == 1);
+	assert(write_log_reg[0] == S2MPS23_RTC_REG_WTSR_SMPL &&
+	       write_log_val[0] == 0x13);
+	assert(last_acpm_type == 2 && last_acpm_speedy == 0);
+
+	/* 2. Calling shutdown again when bits [7:6] already clear performs no write */
+	write_log_cnt = 0;
+	test_exported_driver->shutdown(&pdev);
+	assert(write_log_cnt == 0 && pmic_regs[S2MPS23_RTC_REG_WTSR_SMPL] == 0x13);
+
+	/* 3. Non-poweroff reboot (SYSTEM_RESTART) leaves WTSR/SMPL untouched */
+	pmic_regs[S2MPS23_RTC_REG_WTSR_SMPL] = 0xd3;
+	system_state = SYSTEM_RESTART;
+	test_exported_driver->shutdown(&pdev);
+	assert(write_log_cnt == 0 && pmic_regs[S2MPS23_RTC_REG_WTSR_SMPL] == 0xd3);
+
+	/* 4. Read failure aborts without blindly overwriting 0x01 */
+	system_state = SYSTEM_POWER_OFF;
+	inject_read_err = -EIO;
+	test_exported_driver->shutdown(&pdev);
+	assert(write_log_cnt == 0 && pmic_regs[S2MPS23_RTC_REG_WTSR_SMPL] == 0xd3);
+	inject_read_err = 0;
+}
+
 int main(void)
 {
 	test_codec_roundtrips();
 	test_probe_and_ops();
-	printf("PASS: s2mps23-acpm-rtc host unit tests (codec, probe, RUDR/WUDR/AUDR, bounds, errors)\n");
+	test_shutdown_wtsr_smpl();
+	printf("PASS: s2mps23-acpm-rtc host unit tests (codec, probe, RUDR/WUDR/AUDR, shutdown, bounds, errors)\n");
 	return 0;
 }
 EOF

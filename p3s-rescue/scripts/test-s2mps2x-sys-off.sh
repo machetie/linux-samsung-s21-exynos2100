@@ -639,6 +639,7 @@ enum system_states system_state = SYSTEM_RUNNING;
 /* Mock state */
 static u8 pmic_common_regs[256];
 static u8 pmic_regs[256];
+static u8 sub_pmic_regs[256];
 static u32 pmu_regs[0x4000 / 4];
 
 struct reg_event {
@@ -786,7 +787,7 @@ static int mock_pmic_read_reg(struct acpm_handle *h, unsigned int acpm_chan,
 			      u8 type, u8 reg, u8 chan, u8 *buf)
 {
 	(void)h;
-	assert(acpm_chan == 2 && chan == 0);
+	assert(acpm_chan == 2 && chan <= 1);
 	if (type == 0) {
 		if (inject_pmicid_err)
 			return inject_pmicid_err;
@@ -794,7 +795,7 @@ static int mock_pmic_read_reg(struct acpm_handle *h, unsigned int acpm_chan,
 		return 0;
 	}
 	assert(type == 1);
-	*buf = pmic_regs[reg];
+	*buf = (chan == 0) ? pmic_regs[reg] : sub_pmic_regs[reg];
 	record_event(false, false, reg, *buf);
 	return 0;
 }
@@ -803,8 +804,11 @@ static int mock_pmic_write_reg(struct acpm_handle *h, unsigned int acpm_chan,
 			       u8 type, u8 reg, u8 chan, u8 val)
 {
 	(void)h;
-	assert(acpm_chan == 2 && chan == 0 && type == 1);
-	pmic_regs[reg] = val;
+	assert(acpm_chan == 2 && chan <= 1 && type == 1);
+	if (chan == 0)
+		pmic_regs[reg] = val;
+	else
+		sub_pmic_regs[reg] = val;
 	record_event(false, true, reg, val);
 	return 0;
 }
@@ -842,6 +846,7 @@ static void reset_env(void)
 {
 	memset(pmic_common_regs, 0, sizeof(pmic_common_regs));
 	memset(pmic_regs, 0, sizeof(pmic_regs));
+	memset(sub_pmic_regs, 0, sizeof(sub_pmic_regs));
 	memset(pmu_regs, 0, sizeof(pmu_regs));
 	memset(events, 0, sizeof(events));
 	memset(sys_off_handlers, 0, sizeof(sys_off_handlers));
@@ -934,15 +939,24 @@ static void test_evt1_poweroff_full_seq(void)
 	assert(enter_wfi_calls == 1 && enter_wfi_last_chan == 4);
 	assert(enter_wfi_event_idx > idx_be);
 
-	/* POWER_OFF sets PMU 0x3b20 BIT(13), polls 0x0a10 BIT(22), clears PS_HOLD */
+	/* POWER_OFF sets PMU 0x3b20 BIT(13), polls 0x0a10 BIT(22), tags INFORM2 'p', clears PS_HOLD */
 	event_cnt = 0;
 	total_udelay_us = 0;
 	total_mdelay_ms = 0;
+	pmu_regs[EXYNOS2100_PMU_INFORM2 >> 2] = 0x12345678U;
 	off_data.cb_data = sys_off_handlers[SYS_OFF_MODE_POWER_OFF].cb_data;
 	assert(sys_off_handlers[SYS_OFF_MODE_POWER_OFF].cb(&off_data) == NOTIFY_DONE);
 	assert(pmu_regs[EXYNOS2100_PMU_NPU_PWR_CTRL >> 2] & EXYNOS2100_PMU_NPU_CTRL_BIT);
 	assert(npu_stat_polls == 4);
 	assert(total_udelay_us == (3 * 50 + 200));
+	assert(pmu_regs[EXYNOS2100_PMU_INFORM2 >> 2] == 0x12705678U);
+	{
+		u32 tmp = 0;
+		int idx_inf2 = find_write_val(true, EXYNOS2100_PMU_INFORM2, &tmp);
+		int idx_psh = find_write_val(true, EXYNOS2100_PMU_PS_HOLD_CTRL, &tmp);
+
+		assert(idx_inf2 >= 0 && idx_psh > idx_inf2);
+	}
 	assert((pmu_regs[EXYNOS2100_PMU_PS_HOLD_CTRL >> 2] & EXYNOS2100_PMU_PS_HOLD_EN) == 0);
 }
 
@@ -1008,16 +1022,23 @@ static void test_negative_controls(void)
 	assert(find_write_val(false, 0xbb, &val) < 0);
 	assert(enter_wfi_calls == 1);
 
-	/* 3. S2MPS24 sub-PMIC does not register power-off handlers or write 0x1b */
+	/* 3. S2MPS24 sub-PMIC does not register power-off handlers or touch 0x1b, clears WTSR 0x18 BIT(2) only on POWER_OFF */
 	reset_env();
+	sub_pmic_regs[S2MPS24_PMIC_REG_0X18] = 0x3d;
 	pmic_np = (struct device_node){ .name = "pmic-sub", .has_pmu = true };
 	init_pdev(&pdev, &parent, &pmic_np, &parent_np, &s2mps2x_of_match[1]);
 	assert(test_registered_drv->probe(&pdev) == 0);
 	assert(!sys_off_handlers[SYS_OFF_MODE_POWER_OFF_PREPARE].registered);
 	assert(!sys_off_handlers[SYS_OFF_MODE_POWER_OFF].registered);
+	event_cnt = 0;
+	system_state = SYSTEM_RESTART;
+	test_registered_drv->shutdown(&pdev);
+	assert(sub_pmic_regs[S2MPS24_PMIC_REG_0X18] == 0x3d);
+	assert(event_cnt == 0);
 	system_state = SYSTEM_POWER_OFF;
 	test_registered_drv->shutdown(&pdev);
-	assert(event_cnt == 0);
+	assert(sub_pmic_regs[S2MPS24_PMIC_REG_0X18] == 0x39);
+	assert(find_write_val(false, S2MPS23_PMIC_REG_0X1B, &val) < 0);
 
 	/* 4. Missing samsung,pmu property keeps regulator probe functional without poweroff */
 	reset_env();

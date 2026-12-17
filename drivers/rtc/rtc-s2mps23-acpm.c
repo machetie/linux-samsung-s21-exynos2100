@@ -13,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/reboot.h>
 #include <linux/rtc.h>
 
 #define S2MPS23_ACPM_DEFAULT_CHAN	2
@@ -304,6 +305,43 @@ static int s2mps23_rtc_probe(struct platform_device *pdev)
 	return devm_rtc_register_device(priv->rtc);
 }
 
+static void s2mps23_rtc_shutdown(struct platform_device *pdev)
+{
+	struct s2mps23_rtc *priv = platform_get_drvdata(pdev);
+	u8 val = 0;
+	u8 new_val;
+	u8 rb = 0;
+	int rb_ret;
+	int ret;
+
+	pr_emerg("s2mps23-rtc: shutdown enter (system_state=%d priv=%d)\n",
+		 system_state, priv != NULL);
+
+	if (!priv || system_state != SYSTEM_POWER_OFF)
+		return;
+
+	ret = s2mps23_rtc_read_reg(priv, S2MPS23_RTC_REG_WTSR_SMPL, &val);
+	pr_emerg("s2mps23-rtc: read WTSR_SMPL (0x%02x)=0x%02x ret=%d\n",
+		 S2MPS23_RTC_REG_WTSR_SMPL, val, ret);
+	if (ret) {
+		dev_err(priv->dev, "failed to read WTSR_SMPL (0x%02x): %d\n",
+			S2MPS23_RTC_REG_WTSR_SMPL, ret);
+		return;
+	}
+
+	new_val = val & ~S2MPS23_RTC_WTSR_SMPL_MASK;
+	if (new_val == val)
+		return;
+
+	ret = s2mps23_rtc_write_reg(priv, S2MPS23_RTC_REG_WTSR_SMPL, new_val);
+	rb_ret = s2mps23_rtc_read_reg(priv, S2MPS23_RTC_REG_WTSR_SMPL, &rb);
+	pr_emerg("s2mps23-rtc: clear WTSR_SMPL (0x%02x) 0x%02x->0x%02x ret=%d (readback=0x%02x ret=%d)\n",
+		 S2MPS23_RTC_REG_WTSR_SMPL, val, new_val, ret, rb, rb_ret);
+	if (ret)
+		dev_err(priv->dev, "failed to clear WTSR_SMPL (0x%02x): %d\n",
+			S2MPS23_RTC_REG_WTSR_SMPL, ret);
+}
+
 static const struct of_device_id s2mps23_rtc_of_match[] = {
 	{ .compatible = "samsung,s2mps23-acpm-rtc" },
 	{ }
@@ -312,6 +350,7 @@ MODULE_DEVICE_TABLE(of, s2mps23_rtc_of_match);
 
 static struct platform_driver s2mps23_rtc_driver = {
 	.probe = s2mps23_rtc_probe,
+	.shutdown = s2mps23_rtc_shutdown,
 	.driver = {
 		.name = "s2mps23-acpm-rtc",
 		.of_match_table = s2mps23_rtc_of_match,
