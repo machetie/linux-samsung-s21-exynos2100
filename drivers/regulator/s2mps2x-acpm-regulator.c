@@ -46,7 +46,10 @@
 #define S2MPS23_COMMON_REG_PMICID	0x0d
 #define S2MPS23_PMIC_REV_MASK		GENMASK(3, 0)
 
-/* S2MPS23 PMIC power-off sequence registers (type 1, EVT1+) */
+/* S2MPS23 PMIC power-on/off reason and sequence registers (type 1) */
+#define S2MPS23_PMIC_REG_PWRONSRC	0x10
+#define S2MPS23_PMIC_REG_OFFSRC1	0x11
+#define S2MPS23_PMIC_REG_OFFSRC2	0x12
 #define S2MPS23_PMIC_REG_0X15		0x15
 #define S2MPS23_PMIC_REG_0X17		0x17
 #define S2MPS23_PMIC_REG_0X1B		0x1b
@@ -63,9 +66,12 @@
 #define S2MPS23_PMIC_INST_ACOK_EN	BIT(2)
 #define S2MPS23_PMIC_0XD8_VAL		BIT(2)
 
-/* Exynos 2100 PMU registers for power-off handshake */
+/* Exynos 2100 PMU registers for power-off handshake and reset reason */
 #define EXYNOS2100_PMU_PS_HOLD_CTRL	0x030c
 #define EXYNOS2100_PMU_PS_HOLD_EN	BIT(8)
+#define EXYNOS2100_PMU_RST_STAT		0x0404
+#define EXYNOS2100_PMU_INFORM2		0x0808
+#define EXYNOS2100_PMU_INFORM3		0x080c
 #define EXYNOS2100_PMU_NPU_PWR_STAT	0x0a10
 #define EXYNOS2100_PMU_NPU_STAT_DONE	BIT(22)
 #define EXYNOS2100_PMU_NPU_PWR_CTRL	0x3b20
@@ -306,13 +312,27 @@ static const struct s2mps2x_variant s2mps24_variant = {
 
 static int s2mps23_power_off_seq_wa(struct s2mps2x_ctx *ctx)
 {
+	static const struct {
+		u8 reg;
+		u8 val;
+	} seq_writes[] = {
+		{ S2MPS23_PMIC_REG_0XBB, 0x81 },
+		{ S2MPS23_PMIC_REG_0XBC, 0x00 },
+		{ S2MPS23_PMIC_REG_0XBD, 0xa0 },
+		{ S2MPS23_PMIC_REG_0XBE, 0x50 },
+	};
 	unsigned int val = 0;
+	unsigned int i;
 	int ret;
+
+	pr_emerg("s2mps2x: seq_wa enter (pmic_rev=%u)\n", ctx->pmic_rev);
 
 	if (!ctx->pmic_rev)
 		return 0;
 
 	ret = regmap_read(ctx->regmap, S2MPS23_PMIC_REG_0X17, &val);
+	pr_emerg("s2mps2x: seq_wa read 0x%02x=0x%02x ret=%d\n",
+		 S2MPS23_PMIC_REG_0X17, val, ret);
 	if (ret) {
 		dev_err(ctx->dev, "failed to read PMIC reg 0x17: %d\n", ret);
 		return ret;
@@ -322,36 +342,39 @@ static int s2mps23_power_off_seq_wa(struct s2mps2x_ctx *ctx)
 		ret = regmap_update_bits(ctx->regmap, S2MPS23_PMIC_REG_0X15,
 					 S2MPS23_PMIC_0X15_MASK,
 					 S2MPS23_PMIC_0X15_VAL);
+		pr_emerg("s2mps2x: seq_wa update 0x%02x -> %d\n",
+			 S2MPS23_PMIC_REG_0X15, ret);
 		if (ret)
 			return ret;
 
 		ret = regmap_update_bits(ctx->regmap, S2MPS23_PMIC_REG_0X17,
 					 S2MPS23_PMIC_0X17_VAL,
 					 S2MPS23_PMIC_0X17_VAL);
+		pr_emerg("s2mps2x: seq_wa update 0x%02x -> %d\n",
+			 S2MPS23_PMIC_REG_0X17, ret);
 		if (ret)
 			return ret;
 
 		ret = regmap_update_bits(ctx->regmap, S2MPS23_PMIC_REG_0XD8,
 					 S2MPS23_PMIC_0XD8_VAL,
 					 S2MPS23_PMIC_0XD8_VAL);
+		pr_emerg("s2mps2x: seq_wa update 0x%02x -> %d\n",
+			 S2MPS23_PMIC_REG_0XD8, ret);
 		if (ret)
 			return ret;
 	}
 
-	ret = regmap_write(ctx->regmap, S2MPS23_PMIC_REG_0XBB, 0x81);
-	if (ret)
-		return ret;
-	ret = regmap_write(ctx->regmap, S2MPS23_PMIC_REG_0XBC, 0x00);
-	if (ret)
-		return ret;
-	ret = regmap_write(ctx->regmap, S2MPS23_PMIC_REG_0XBD, 0xa0);
-	if (ret)
-		return ret;
-	ret = regmap_write(ctx->regmap, S2MPS23_PMIC_REG_0XBE, 0x50);
-	if (ret)
-		return ret;
+	for (i = 0; i < ARRAY_SIZE(seq_writes); i++) {
+		ret = regmap_write(ctx->regmap, seq_writes[i].reg,
+				   seq_writes[i].val);
+		pr_emerg("s2mps2x: seq_wa write 0x%02x=0x%02x -> %d\n",
+			 seq_writes[i].reg, seq_writes[i].val, ret);
+		if (ret)
+			return ret;
+	}
 
 	mdelay(50);
+	pr_emerg("s2mps2x: seq_wa complete\n");
 	return 0;
 }
 
@@ -360,12 +383,17 @@ static int s2mps2x_power_off_prepare(struct sys_off_data *off_data)
 	struct s2mps2x_ctx *ctx = off_data->cb_data;
 	int ret;
 
+	pr_emerg("s2mps2x: power_off_prepare enter (wfi_chan=%u, pmic_rev=%u)\n",
+		 ctx->wfi_chan, ctx->pmic_rev);
+
 	ret = s2mps23_power_off_seq_wa(ctx);
 	if (ret)
 		dev_err(ctx->dev, "power-off seq WA failed: %d\n", ret);
 
 	if (ctx->acpm->ops->pm.enter_wfi) {
 		ret = ctx->acpm->ops->pm.enter_wfi(ctx->acpm, ctx->wfi_chan);
+		pr_emerg("s2mps2x: enter_wfi chan=%u -> %d\n",
+			 ctx->wfi_chan, ret);
 		if (ret)
 			dev_err(ctx->dev, "ACPM enter_wfi failed: %d\n", ret);
 	}
@@ -380,9 +408,13 @@ static int s2mps2x_power_off(struct sys_off_data *off_data)
 	unsigned int i;
 	int ret;
 
-	regmap_update_bits(ctx->pmu, EXYNOS2100_PMU_NPU_PWR_CTRL,
-			   EXYNOS2100_PMU_NPU_CTRL_BIT,
-			   EXYNOS2100_PMU_NPU_CTRL_BIT);
+	pr_emerg("s2mps2x: power_off enter\n");
+
+	ret = regmap_update_bits(ctx->pmu, EXYNOS2100_PMU_NPU_PWR_CTRL,
+				 EXYNOS2100_PMU_NPU_CTRL_BIT,
+				 EXYNOS2100_PMU_NPU_CTRL_BIT);
+	pr_emerg("s2mps2x: PMU NPU_PWR_CTRL (0x%04x) -> %d\n",
+		 EXYNOS2100_PMU_NPU_PWR_CTRL, ret);
 
 	for (i = 0; i < EXYNOS2100_PMU_NPU_POLL_TRIES; i++) {
 		ret = regmap_read(ctx->pmu, EXYNOS2100_PMU_NPU_PWR_STAT, &val);
@@ -390,16 +422,49 @@ static int s2mps2x_power_off(struct sys_off_data *off_data)
 			break;
 		udelay(50);
 	}
+	pr_emerg("s2mps2x: PMU NPU_PWR_STAT (0x%04x) tries=%u val=0x%08x ret=%d\n",
+		 EXYNOS2100_PMU_NPU_PWR_STAT, i, val, ret);
 
 	udelay(200);
 
-	regmap_update_bits(ctx->pmu, EXYNOS2100_PMU_PS_HOLD_CTRL,
-			   EXYNOS2100_PMU_PS_HOLD_EN, 0);
+	val = 0;
+	ret = regmap_read(ctx->pmu, EXYNOS2100_PMU_PS_HOLD_CTRL, &val);
+	pr_emerg("s2mps2x: clearing PS_HOLD (0x%04x=0x%08x, ret=%d)\n",
+		 EXYNOS2100_PMU_PS_HOLD_CTRL, val, ret);
+
+	ret = regmap_update_bits(ctx->pmu, EXYNOS2100_PMU_PS_HOLD_CTRL,
+				 EXYNOS2100_PMU_PS_HOLD_EN, 0);
+	pr_emerg("s2mps2x: PS_HOLD cleared -> %d\n", ret);
 
 	mdelay(1000);
 	pr_emerg("s2mps2x: unable to power off system\n");
 
 	return NOTIFY_DONE;
+}
+
+static void s2mps2x_log_reset_reason(struct s2mps2x_ctx *ctx)
+{
+	unsigned int rst_stat = 0, inform2 = 0, inform3 = 0;
+	unsigned int pwronsrc = 0, offsrc1 = 0, offsrc2 = 0, reg_1b = 0;
+	int r_rst, r_inf2, r_inf3, r_pon, r_off1, r_off2, r_1b, c1, c2;
+
+	r_rst = regmap_read(ctx->pmu, EXYNOS2100_PMU_RST_STAT, &rst_stat);
+	r_inf2 = regmap_read(ctx->pmu, EXYNOS2100_PMU_INFORM2, &inform2);
+	r_inf3 = regmap_read(ctx->pmu, EXYNOS2100_PMU_INFORM3, &inform3);
+
+	r_pon = regmap_read(ctx->regmap, S2MPS23_PMIC_REG_PWRONSRC, &pwronsrc);
+	r_off1 = regmap_read(ctx->regmap, S2MPS23_PMIC_REG_OFFSRC1, &offsrc1);
+	r_off2 = regmap_read(ctx->regmap, S2MPS23_PMIC_REG_OFFSRC2, &offsrc2);
+	r_1b = regmap_read(ctx->regmap, S2MPS23_PMIC_REG_0X1B, &reg_1b);
+
+	c1 = regmap_write(ctx->regmap, S2MPS23_PMIC_REG_OFFSRC1, 0);
+	c2 = regmap_write(ctx->regmap, S2MPS23_PMIC_REG_OFFSRC2, 0);
+
+	dev_info(ctx->dev,
+		 "reset_reason: PMU RST_STAT=0x%08x(%d) INFORM2=0x%08x(%d) INFORM3=0x%08x(%d) PMIC PWRONSRC=0x%02x(%d) OFFSRC1=0x%02x(%d/clr:%d) OFFSRC2=0x%02x(%d/clr:%d) 0x1B=0x%02x(%d)\n",
+		 rst_stat, r_rst, inform2, r_inf2, inform3, r_inf3,
+		 pwronsrc, r_pon, offsrc1, r_off1, c1, offsrc2, r_off2, c2,
+		 reg_1b, r_1b);
 }
 
 static int s2mps2x_init_poweroff(struct platform_device *pdev,
@@ -437,6 +502,8 @@ static int s2mps2x_init_poweroff(struct platform_device *pdev,
 	else
 		ctx->pmic_rev = pmic_id & S2MPS23_PMIC_REV_MASK;
 
+	s2mps2x_log_reset_reason(ctx);
+
 	ret = devm_register_sys_off_handler(dev, SYS_OFF_MODE_POWER_OFF_PREPARE,
 					    SYS_OFF_PRIO_DEFAULT,
 					    s2mps2x_power_off_prepare, ctx);
@@ -451,13 +518,24 @@ static int s2mps2x_init_poweroff(struct platform_device *pdev,
 		return dev_err_probe(dev, ret,
 				     "failed to register power-off handler\n");
 
+	dev_info(dev,
+		 "registered sys-off handlers: prepare prio=%d power_off prio=%d (pmic_id=0x%02x rev=%u wfi_chan=%u)\n",
+		 SYS_OFF_PRIO_DEFAULT, SYS_OFF_PRIO_HIGH,
+		 pmic_id, ctx->pmic_rev, ctx->wfi_chan);
+
 	return 0;
 }
 
 static void s2mps2x_shutdown(struct platform_device *pdev)
 {
 	struct s2mps2x_ctx *ctx = platform_get_drvdata(pdev);
+	unsigned int val = 0;
+	int rb_ret;
 	int ret;
+
+	pr_emerg("s2mps2x: shutdown enter (system_state=%d has_power_off=%d pmic_rev=%u)\n",
+		 system_state, ctx ? ctx->var->has_power_off : -1,
+		 ctx ? ctx->pmic_rev : 0);
 
 	if (!ctx || !ctx->var->has_power_off || !ctx->pmic_rev)
 		return;
@@ -468,6 +546,9 @@ static void s2mps2x_shutdown(struct platform_device *pdev)
 	ret = regmap_update_bits(ctx->regmap, S2MPS23_PMIC_REG_0X1B,
 				 S2MPS23_PMIC_INST_ACOK_EN,
 				 S2MPS23_PMIC_INST_ACOK_EN);
+	rb_ret = regmap_read(ctx->regmap, S2MPS23_PMIC_REG_0X1B, &val);
+	pr_emerg("s2mps2x: shutdown set INST_ACOK_EN (0x%02x) -> %d (readback=0x%02x ret=%d)\n",
+		 S2MPS23_PMIC_REG_0X1B, ret, val, rb_ret);
 	if (ret)
 		dev_err(ctx->dev, "failed to set INST_ACOK_EN: %d\n", ret);
 }

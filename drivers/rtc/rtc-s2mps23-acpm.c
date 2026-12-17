@@ -20,6 +20,7 @@
 #define S2MPS23_ACPM_SPEEDY_CHAN	0
 
 #define S2MPS23_RTC_REG_CTRL		0x00
+#define S2MPS23_RTC_REG_WTSR_SMPL	0x01
 #define S2MPS23_RTC_REG_UPDATE		0x02
 #define S2MPS23_RTC_REG_SEC		0x05
 
@@ -34,6 +35,7 @@
 
 #define S2MPS23_RTC_BCD_EN_MASK		BIT(0)
 #define S2MPS23_RTC_MODEL24_MASK	BIT(1)
+#define S2MPS23_RTC_WTSR_SMPL_MASK	(BIT(7) | BIT(6))
 
 #define S2MPS23_RTC_RUDR_MASK		BIT(0)
 #define S2MPS23_RTC_WUDR_MASK		BIT(1)
@@ -224,6 +226,8 @@ static int s2mps23_rtc_init_hw(struct s2mps23_rtc *priv)
 
 	ctrl_want = (ctrl & ~S2MPS23_RTC_BCD_EN_MASK) |
 		    S2MPS23_RTC_MODEL24_MASK;
+	u8 wtsr_smpl = 0;
+
 	if (ctrl != ctrl_want) {
 		ret = s2mps23_rtc_write_reg(priv, S2MPS23_RTC_REG_CTRL,
 					    ctrl_want);
@@ -234,6 +238,16 @@ static int s2mps23_rtc_init_hw(struct s2mps23_rtc *priv)
 		if (ret)
 			return ret;
 	}
+
+	ret = s2mps23_rtc_read_reg(priv, S2MPS23_RTC_REG_WTSR_SMPL, &wtsr_smpl);
+	if (ret)
+		dev_warn(priv->dev, "failed to read RTC WTSR_SMPL (0x01): %d\n",
+			 ret);
+	else
+		dev_info(priv->dev,
+			 "RTC WTSR_SMPL (0x01)=0x%02x (en_bits=0x%02x)\n",
+			 wtsr_smpl,
+			 (u8)(wtsr_smpl & S2MPS23_RTC_WTSR_SMPL_MASK));
 
 	return 0;
 }
