@@ -114,6 +114,11 @@ def validate_haptic(defconfig_raw, dtsi_raw, dts_raw, status_raw, details_raw):
     else:
         notes.append("STATUS.md Vibration motor row stays white circle and documents cs40l25a")
 
+    haptic_detail_rows = [l for l in details_raw.splitlines() if l.startswith("| Vibration motor (haptic) |")]
+    sbd_232_rows = [
+        l for l in details_raw.splitlines()
+        if re.match(r"^\|\s*2026-12-17\s*\|", l) and "d0754be14" in l and "#232" in l
+    ]
     if ("#190" not in details_raw
             or "cs40l25a" not in details_raw
             or "hsi2c_0" not in details_raw
@@ -121,8 +126,17 @@ def validate_haptic(defconfig_raw, dtsi_raw, dts_raw, status_raw, details_raw):
         errs.append("status-details.md missing #190 / cs40l25a / hsi2c_0 / capabilities/ff evidence")
     elif "#232" not in details_raw or "CHIP_NOT_REACHABLE" not in details_raw:
         errs.append("status-details.md missing #232 / CHIP_NOT_REACHABLE haptic bus audit evidence")
+    elif (not haptic_detail_rows
+            or "d0754be14" not in haptic_detail_rows[0]
+            or "2026-12-17T09:40:28Z" not in haptic_detail_rows[0]
+            or "db0acc01-6f68-4563-b5da-812b2bca494c" not in haptic_detail_rows[0]
+            or "chip unreachable on running kernel" not in haptic_detail_rows[0]
+            or not sbd_232_rows
+            or "2026-12-17T09:40:28Z" not in sbd_232_rows[0]
+            or "chip unreachable on running kernel" not in sbd_232_rows[0]):
+        errs.append("status-details.md missing #232 v101 live recheck marker or timestamp")
     else:
-        notes.append("status-details.md documents #190/#232 cs40l25a wiring, CHIP_NOT_REACHABLE, and live capabilities/ff=0")
+        notes.append("status-details.md documents #190/#232 cs40l25a wiring, CHIP_NOT_REACHABLE, capabilities/ff=0, and v101 live recheck (d0754be14, 2026-12-17T09:40:28Z)")
 
     return notes, errs
 
@@ -171,6 +185,14 @@ if run_neg_ctrl:
         ok("neg-ctrl: missing #232 / CHIP_NOT_REACHABLE evidence in status-details.md rejected cleanly")
     else:
         bad(f"neg-ctrl: failed to reject missing #232 / CHIP_NOT_REACHABLE evidence (errs={neg4_errs})")
+
+    # Neg-ctrl 5: dropping v101 live recheck marker / timestamp from status-details.md must fail
+    broken_recheck = details_raw.replace("2026-12-17T09:40:28Z", "0000-00-00T00:00:00Z").replace("chip unreachable on running kernel", "removed")
+    _, neg5_errs = validate_haptic(defconfig_raw, dtsi_raw, dts_raw, status_raw, broken_recheck)
+    if any("v101 live recheck marker" in e for e in neg5_errs):
+        ok("neg-ctrl: missing #232 v101 live recheck marker in status-details.md rejected cleanly")
+    else:
+        bad(f"neg-ctrl: failed to reject missing #232 v101 live recheck marker (errs={neg5_errs})")
 
 print(f"Summary: {passes} passed, {fails} failed")
 sys.exit(0 if fails == 0 else 1)
