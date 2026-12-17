@@ -112,6 +112,17 @@ check_repo() {
 	else
 		bad "status-details.md Fingerprint reader row incomplete for #192"
 	fi
+
+	if [ -n "$fp_detail" ] && \
+		printf '%s\n' "$fp_detail" | grep -q 'v101' && \
+		printf '%s\n' "$fp_detail" | grep -q '875b1a36d' && \
+		printf '%s\n' "$fp_detail" | grep -q '2026-12-17T06:55:30Z' && \
+		printf '%s\n' "$fp_detail" | grep -q 'db0acc01' && \
+		printf '%s\n' "$fp_detail" | grep -q 'chip unreachable'; then
+		ok "status-details.md documents #192 v101 live recheck (875b1a36d, 2026-12-17T06:55:30Z)"
+	else
+		bad "status-details.md Fingerprint reader row missing v101 recheck marker or timestamp"
+	fi
 }
 
 make_fixture_repo() {
@@ -161,6 +172,16 @@ run_negative_controls() {
 		bad "negative control 3 failed: unmeasured ✅ Fingerprint reader row was accepted"
 	else
 		ok "negative control 3 rejected unmeasured ✅ Fingerprint reader row"
+	fi
+
+	# Case 4: remove v101 recheck marker and timestamp from status-details.md
+	case4="${tmp_base}/case4"
+	make_fixture_repo "$case4"
+	sed -i 's/2026-12-17T06:55:30Z/0000-00-00T00:00:00Z/g; s/chip unreachable/removed/g' "${case4}/Documentation/p3s/status-details.md"
+	if "$SCRIPT_PATH" --repo "$case4" --no-self-test >/dev/null 2>&1; then
+		bad "negative control 4 failed: missing v101 recheck marker was accepted"
+	else
+		ok "negative control 4 rejected missing v101 recheck marker"
 	fi
 
 	rm -rf -- "$tmp_base"
