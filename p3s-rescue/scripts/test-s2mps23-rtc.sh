@@ -114,6 +114,14 @@ static inline void dev_set_drvdata(struct device *dev, void *data)
 {
 	dev->drvdata = data;
 }
+static inline __attribute__((format(printf, 2, 3))) void
+mock_dev_printk(const struct device *dev, const char *fmt, ...)
+{
+	(void)dev;
+	(void)fmt;
+}
+#define dev_warn(dev, fmt, ...) mock_dev_printk((dev), (fmt), ##__VA_ARGS__)
+#define dev_info(dev, fmt, ...) mock_dev_printk((dev), (fmt), ##__VA_ARGS__)
 static inline int dev_err_probe(const struct device *dev, int err,
 				const char *fmt, ...)
 {

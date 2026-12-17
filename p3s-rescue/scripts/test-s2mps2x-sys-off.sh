@@ -252,12 +252,23 @@ static inline void *devres_alloc(void (*rel)(struct device *, void *), size_t sz
 }
 static inline void devres_add(struct device *d, void *res) { (void)d; (void)res; }
 static inline void devres_free(void *res) { free(res); }
-#define dev_err(dev, fmt, ...) ((void)(dev))
-#define dev_warn(dev, fmt, ...) ((void)(dev))
-#define dev_info(dev, fmt, ...) ((void)(dev))
-#define dev_vdbg(dev, fmt, ...) ((void)(dev))
-#define dev_err_ratelimited(dev, fmt, ...) ((void)(dev))
-#define pr_emerg(fmt, ...) ((void)0)
+static inline __attribute__((format(printf, 2, 3))) void
+mock_dev_printk(const struct device *dev, const char *fmt, ...)
+{
+	(void)dev;
+	(void)fmt;
+}
+static inline __attribute__((format(printf, 1, 2))) void
+mock_pr_printk(const char *fmt, ...)
+{
+	(void)fmt;
+}
+#define dev_err(dev, fmt, ...) mock_dev_printk((dev), (fmt), ##__VA_ARGS__)
+#define dev_warn(dev, fmt, ...) mock_dev_printk((dev), (fmt), ##__VA_ARGS__)
+#define dev_info(dev, fmt, ...) mock_dev_printk((dev), (fmt), ##__VA_ARGS__)
+#define dev_vdbg(dev, fmt, ...) mock_dev_printk((dev), (fmt), ##__VA_ARGS__)
+#define dev_err_ratelimited(dev, fmt, ...) mock_dev_printk((dev), (fmt), ##__VA_ARGS__)
+#define pr_emerg(fmt, ...) mock_pr_printk((fmt), ##__VA_ARGS__)
 #define WARN_ON_ONCE(x) (x)
 EOF
 
@@ -888,10 +899,14 @@ static void test_evt1_poweroff_full_seq(void)
 	pmic_regs[S2MPS23_PMIC_REG_0X17] = 0x00; /* bit 4 clear */
 	pmic_regs[S2MPS23_PMIC_REG_0X1B] = 0x01;
 	pmic_regs[S2MPS23_PMIC_REG_0XD8] = 0x00;
+	pmic_regs[S2MPS23_PMIC_REG_OFFSRC1] = 0x20;
+	pmic_regs[S2MPS23_PMIC_REG_OFFSRC2] = 0x04;
 	npu_stat_set_after = 4; /* clear for 3 polls, set on 4th */
 
 	init_pdev(&pdev, &parent, &pmic_np, &parent_np, &s2mps2x_of_match[0]);
 	assert(test_registered_drv->probe(&pdev) == 0);
+	assert(pmic_regs[S2MPS23_PMIC_REG_OFFSRC1] == 0);
+	assert(pmic_regs[S2MPS23_PMIC_REG_OFFSRC2] == 0);
 
 	assert(sys_off_handlers[SYS_OFF_MODE_POWER_OFF_PREPARE].registered);
 	assert(sys_off_handlers[SYS_OFF_MODE_POWER_OFF_PREPARE].prio == SYS_OFF_PRIO_DEFAULT);
