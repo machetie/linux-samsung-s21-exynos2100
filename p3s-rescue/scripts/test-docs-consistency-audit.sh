@@ -10,6 +10,7 @@
 set -eu
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
+REPO_DIR=$(cd -- "${SCRIPT_DIR}/../.." && pwd)
 UNDER_TEST="${SCRIPT_DIR}/test-docs-consistency.sh"
 
 PASS=0
@@ -170,6 +171,40 @@ elif grep -q "claims 'docs/host-test only since' but runtime/recipe script(s) ch
 else
 	bad "negative control failed with unexpected diagnostic"
 	cat "${TMPDIR_ROOT}/case5.out" >&2
+fi
+
+# Case 6 (negative control): #244 row enforcement + row removed -> FAIL
+MATRIX_FILE="${REPO_DIR}/docs/p3s-acceptance-matrix.md"
+if [ -f "${MATRIX_FILE}" ] \
+	&& head -n 1 "${MATRIX_FILE}" | grep -qE '#244([^0-9]|$)' \
+	&& grep -q '^| \*\*#244\*\* |' "${MATRIX_FILE}"; then
+	ok "repo docs/p3s-acceptance-matrix.md includes #244 headline and summary row"
+else
+	bad "repo docs/p3s-acceptance-matrix.md missing #244 headline or summary row"
+fi
+
+R6="${TMPDIR_ROOT}/case6"
+init_fixture_repo "${R6}" >/dev/null
+cat >> "${R6}/RESULT.txt" <<'EOF'
+[POWEROFF_CI_244] ts=2026-12-17T14:58:50Z verdict=PASS_CI_PENDING_OWNER_TEST issue=https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/244
+EOF
+printf '| **#244** | Power off always reboots | PENDING_OWNER_TEST (OPEN) | v102-s2mps23-poweroff-244 |\n' >> "${R6}/docs/p3s-acceptance-matrix.md"
+git -C "${R6}" add docs/p3s-acceptance-matrix.md
+git -C "${R6}" commit -q -m "docs: add #244 matrix row (#244)"
+if run_check "${R6}" "${TMPDIR_ROOT}/case6_pos.out"; then
+	ok "fixture with [POWEROFF_CI_244] and #244 matrix row passed"
+else
+	bad "fixture with [POWEROFF_CI_244] and #244 matrix row failed unexpectedly"
+	cat "${TMPDIR_ROOT}/case6_pos.out" >&2
+fi
+sed -i '/^| \*\*#244\*\* |/d' "${R6}/docs/p3s-acceptance-matrix.md"
+if run_check "${R6}" "${TMPDIR_ROOT}/case6_neg.out"; then
+	bad "negative control failed: #244 row removed unexpectedly passed"
+elif grep -q "docs/p3s-acceptance-matrix.md missing row(s) for closed-issue RESULT.txt PASS entries: #244" "${TMPDIR_ROOT}/case6_neg.out"; then
+	ok "negative control caught removed #244 matrix row"
+else
+	bad "negative control failed with unexpected diagnostic"
+	cat "${TMPDIR_ROOT}/case6_neg.out" >&2
 fi
 
 printf 'Summary: %d passed, %d failed\n' "${PASS}" "${FAIL}"
