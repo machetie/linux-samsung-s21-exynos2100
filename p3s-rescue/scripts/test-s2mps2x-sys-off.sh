@@ -20,7 +20,7 @@ for f in "${REG_C}" "${ACPM_C}" "${DTSI}"; do
 	fi
 done
 
-TMPDIR_HOST=$(mktemp -d /tmp/p3s-s2mps2x-poweroff-test.XXXXXX)
+TMPDIR_HOST=$(mktemp -d /tmp/p3s-s2mps2x-sys-off-test.XXXXXX)
 trap 'rm -rf "${TMPDIR_HOST}"' EXIT
 INC_DIR="${TMPDIR_HOST}/include"
 mkdir -p "${INC_DIR}/linux/firmware/samsung" \

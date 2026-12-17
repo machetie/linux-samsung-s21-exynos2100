@@ -101,7 +101,7 @@ jobs:
             test-rootfs-drift.sh
             test-rootfs-systemd-units.sh
             test-s2mps23-rtc.sh
-            test-s2mps2x-poweroff.sh
+            test-s2mps2x-sys-off.sh
             test-simpledrm-panel.sh
             test-thermal-cooling.sh
             test-touch-accept.sh
