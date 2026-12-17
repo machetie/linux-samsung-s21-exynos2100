@@ -66,11 +66,17 @@
 #define S2MPS23_PMIC_INST_ACOK_EN	BIT(2)
 #define S2MPS23_PMIC_0XD8_VAL		BIT(2)
 
+/* S2MPS24 sub-PMIC WTSR control register (type 1, speedy 1) */
+#define S2MPS24_PMIC_REG_0X18		0x18
+#define S2MPS24_PMIC_WTSR_EN		BIT(2)
+
 /* Exynos 2100 PMU registers for power-off handshake and reset reason */
 #define EXYNOS2100_PMU_PS_HOLD_CTRL	0x030c
 #define EXYNOS2100_PMU_PS_HOLD_EN	BIT(8)
 #define EXYNOS2100_PMU_RST_STAT		0x0404
 #define EXYNOS2100_PMU_INFORM2		0x0808
+#define EXYNOS2100_PMU_INFORM2_MAGIC_MASK	GENMASK(23, 16)
+#define EXYNOS2100_PMU_INFORM2_POWEROFF	(0x70U << 16)
 #define EXYNOS2100_PMU_INFORM3		0x080c
 #define EXYNOS2100_PMU_NPU_PWR_STAT	0x0a10
 #define EXYNOS2100_PMU_NPU_STAT_DONE	BIT(22)
@@ -94,6 +100,8 @@ struct s2mps2x_variant {
 	unsigned int acpm_chan;
 	unsigned int wfi_chan;
 	bool has_power_off;
+	u8 wtsr_reg;
+	u8 wtsr_mask;
 	const struct s2mps2x_ldo *ldos;
 	unsigned int num_ldos;
 	const struct s2mps2x_group *groups;	/* [1..4] */
@@ -306,6 +314,8 @@ static const struct s2mps2x_variant s2mps24_variant = {
 	.speedy = 1,
 	.acpm_chan = 2,
 	.has_power_off = false,
+	.wtsr_reg = S2MPS24_PMIC_REG_0X18,
+	.wtsr_mask = S2MPS24_PMIC_WTSR_EN,
 	.ldos = s2mps24_ldos,
 	.num_ldos = ARRAY_SIZE(s2mps24_ldos),
 };
@@ -427,6 +437,27 @@ static int s2mps2x_power_off(struct sys_off_data *off_data)
 
 	udelay(200);
 
+	/*
+	 * Stock sec_reboot.ko (sec_power_off, DT magic-inform=<0x808>) writes
+	 * ASCII 'p' (0x70) into bits [23:16] of PMU_INFORM2 (0x0808) while
+	 * preserving bits [31:24] and [15:0] (sec_reboot writes 'N' 0x4e for
+	 * warm reboot). INFORM2 survives PS_HOLD deassertion and tells S-Boot
+	 * that power-off was kernel-requested rather than a reset or fault.
+	 */
+	val = 0;
+	ret = regmap_read(ctx->pmu, EXYNOS2100_PMU_INFORM2, &val);
+	if (!ret) {
+		unsigned int next = (val & ~EXYNOS2100_PMU_INFORM2_MAGIC_MASK) |
+				    EXYNOS2100_PMU_INFORM2_POWEROFF;
+		int wret = regmap_write(ctx->pmu, EXYNOS2100_PMU_INFORM2, next);
+
+		pr_emerg("s2mps2x: PMU INFORM2 (0x%04x) 0x%08x->0x%08x ret=%d\n",
+			 EXYNOS2100_PMU_INFORM2, val, next, wret);
+	} else {
+		pr_emerg("s2mps2x: PMU INFORM2 (0x%04x) read failed: %d\n",
+			 EXYNOS2100_PMU_INFORM2, ret);
+	}
+
 	val = 0;
 	ret = regmap_read(ctx->pmu, EXYNOS2100_PMU_PS_HOLD_CTRL, &val);
 	pr_emerg("s2mps2x: clearing PS_HOLD (0x%04x=0x%08x, ret=%d)\n",
@@ -475,6 +506,14 @@ static int s2mps2x_init_poweroff(struct platform_device *pdev,
 	u32 wfi_chan;
 	u8 pmic_id = 0;
 	int ret;
+
+	if (ctx->var->wtsr_mask) {
+		unsigned int wtsr = 0;
+		int wret = regmap_read(ctx->regmap, ctx->var->wtsr_reg, &wtsr);
+
+		dev_info(dev, "sub PMIC WTSR (0x%02x)=0x%02x ret=%d\n",
+			 ctx->var->wtsr_reg, wtsr, wret);
+	}
 
 	if (!ctx->var->has_power_off)
 		return 0;
@@ -533,24 +572,37 @@ static void s2mps2x_shutdown(struct platform_device *pdev)
 	int rb_ret;
 	int ret;
 
-	pr_emerg("s2mps2x: shutdown enter (system_state=%d has_power_off=%d pmic_rev=%u)\n",
+	pr_emerg("s2mps2x: shutdown enter (system_state=%d has_power_off=%d pmic_rev=%u wtsr_mask=0x%02x)\n",
 		 system_state, ctx ? ctx->var->has_power_off : -1,
-		 ctx ? ctx->pmic_rev : 0);
+		 ctx ? ctx->pmic_rev : 0, ctx ? ctx->var->wtsr_mask : 0);
 
-	if (!ctx || !ctx->var->has_power_off || !ctx->pmic_rev)
+	if (!ctx || system_state != SYSTEM_POWER_OFF)
 		return;
 
-	if (system_state != SYSTEM_POWER_OFF)
-		return;
+	if (ctx->var->has_power_off && ctx->pmic_rev) {
+		ret = regmap_update_bits(ctx->regmap, S2MPS23_PMIC_REG_0X1B,
+					 S2MPS23_PMIC_INST_ACOK_EN,
+					 S2MPS23_PMIC_INST_ACOK_EN);
+		rb_ret = regmap_read(ctx->regmap, S2MPS23_PMIC_REG_0X1B, &val);
+		pr_emerg("s2mps2x: shutdown set INST_ACOK_EN (0x%02x) -> %d (readback=0x%02x ret=%d)\n",
+			 S2MPS23_PMIC_REG_0X1B, ret, val, rb_ret);
+		if (ret)
+			dev_err(ctx->dev, "failed to set INST_ACOK_EN: %d\n",
+				ret);
+	}
 
-	ret = regmap_update_bits(ctx->regmap, S2MPS23_PMIC_REG_0X1B,
-				 S2MPS23_PMIC_INST_ACOK_EN,
-				 S2MPS23_PMIC_INST_ACOK_EN);
-	rb_ret = regmap_read(ctx->regmap, S2MPS23_PMIC_REG_0X1B, &val);
-	pr_emerg("s2mps2x: shutdown set INST_ACOK_EN (0x%02x) -> %d (readback=0x%02x ret=%d)\n",
-		 S2MPS23_PMIC_REG_0X1B, ret, val, rb_ret);
-	if (ret)
-		dev_err(ctx->dev, "failed to set INST_ACOK_EN: %d\n", ret);
+	if (ctx->var->wtsr_mask) {
+		val = 0;
+		ret = regmap_update_bits(ctx->regmap, ctx->var->wtsr_reg,
+					 ctx->var->wtsr_mask, 0);
+		rb_ret = regmap_read(ctx->regmap, ctx->var->wtsr_reg, &val);
+		pr_emerg("s2mps2x: shutdown clear WTSR (0x%02x mask=0x%02x) -> %d (readback=0x%02x ret=%d)\n",
+			 ctx->var->wtsr_reg, ctx->var->wtsr_mask, ret,
+			 val, rb_ret);
+		if (ret)
+			dev_err(ctx->dev, "failed to clear WTSR (0x%02x): %d\n",
+				ctx->var->wtsr_reg, ret);
+	}
 }
 
 static int s2mps2x_probe(struct platform_device *pdev)
