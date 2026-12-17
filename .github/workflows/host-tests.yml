@@ -82,6 +82,7 @@ jobs:
             test-exynos-acpm-tmu.sh
             test-exynos-dsim-bl.sh
             test-fingerprint-audit.sh
+            test-flash-boot.sh
             test-gpu-accept.sh
             test-gpu-init.sh
             test-gpu-row-audit.sh
