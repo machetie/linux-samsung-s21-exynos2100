@@ -129,6 +129,18 @@ check_repo() {
 	else
 		bad "status-details.md Modem row incomplete for #195"
 	fi
+
+	if [ -n "$modem_detail" ] && \
+		printf '%s\n' "$modem_detail" | grep -q 'v101' && \
+		printf '%s\n' "$modem_detail" | grep -q 'fb7c19999' && \
+		printf '%s\n' "$modem_detail" | grep -q '2026-12-17T07:30:06Z' && \
+		printf '%s\n' "$modem_detail" | grep -q 'db0acc01-6f68-4563-b5da-812b2bca494c' && \
+		printf '%s\n' "$modem_detail" | grep -q 'chip unreachable on running kernel' && \
+		grep -qE '^\|[[:space:]]*2026-12-17[[:space:]]*\|.*fb7c19999.*#195.*2026-12-17T07:30:06Z.*chip unreachable on running kernel' "$details_md"; then
+		ok "status-details.md documents #195 v101 live recheck (fb7c19999, 2026-12-17T07:30:06Z)"
+	else
+		bad "status-details.md Modem row or Sources by date missing #195 v101 recheck marker or timestamp"
+	fi
 }
 
 make_fixture_repo() {
@@ -188,6 +200,16 @@ run_negative_controls() {
 		bad "negative control 4 failed: unmeasured ✅ Modem row was accepted"
 	else
 		ok "negative control 4 rejected unmeasured ✅ Modem row"
+	fi
+
+	# Case 5: status-details.md drops v101 live recheck marker / timestamp
+	case5="${tmp_base}/case5"
+	make_fixture_repo "$case5"
+	sed -i 's/2026-12-17T07:30:06Z/0000-00-00T00:00:00Z/g; s/chip unreachable on running kernel/removed/g' "${case5}/Documentation/p3s/status-details.md"
+	if "$SCRIPT_PATH" --repo "$case5" --no-self-test >/dev/null 2>&1; then
+		bad "negative control 5 failed: missing v101 recheck marker was accepted"
+	else
+		ok "negative control 5 rejected missing v101 recheck marker"
 	fi
 
 	rm -rf -- "$tmp_base"
