@@ -149,6 +149,23 @@ check_repo() {
 	else
 		bad "status-details.md Rear cameras row incomplete for #201"
 	fi
+
+	if [ -n "$cam_detail" ] && [ -n "$rcam_detail" ] && \
+		printf '%s\n' "$cam_detail" | grep -q 'v101' && \
+		printf '%s\n' "$cam_detail" | grep -q '280b8acc1' && \
+		printf '%s\n' "$cam_detail" | grep -q '2026-12-17T08:59:19Z' && \
+		printf '%s\n' "$cam_detail" | grep -q 'db0acc01-6f68-4563-b5da-812b2bca494c' && \
+		printf '%s\n' "$cam_detail" | grep -q 'sensors unreachable on running kernel' && \
+		printf '%s\n' "$rcam_detail" | grep -q 'v101' && \
+		printf '%s\n' "$rcam_detail" | grep -q '280b8acc1' && \
+		printf '%s\n' "$rcam_detail" | grep -q '2026-12-17T08:59:19Z' && \
+		printf '%s\n' "$rcam_detail" | grep -q 'db0acc01-6f68-4563-b5da-812b2bca494c' && \
+		printf '%s\n' "$rcam_detail" | grep -q 'sensors unreachable on running kernel' && \
+		grep -qE '^\|[[:space:]]*2026-12-17[[:space:]]*\|.*280b8acc1.*#199.*#201.*2026-12-17T08:59:19Z.*sensors unreachable on running kernel' "$details_md"; then
+		ok "status-details.md documents #199/#201 v101 live recheck (280b8acc1, 2026-12-17T08:59:19Z)"
+	else
+		bad "status-details.md camera rows or Sources by date missing #199/#201 v101 recheck marker or timestamp"
+	fi
 }
 
 make_fixture_repo() {
@@ -218,6 +235,16 @@ run_negative_controls() {
 		bad "negative control 5 failed: unmeasured ✅ Rear cameras row was accepted"
 	else
 		ok "negative control 5 rejected unmeasured ✅ Rear cameras row"
+	fi
+
+	# Case 6: status-details.md drops v101 live recheck marker / timestamp
+	case6="${tmp_base}/case6"
+	make_fixture_repo "$case6"
+	sed -i 's/2026-12-17T08:59:19Z/0000-00-00T00:00:00Z/g; s/sensors unreachable on running kernel/removed/g' "${case6}/Documentation/p3s/status-details.md"
+	if "$SCRIPT_PATH" --repo "$case6" --no-self-test >/dev/null 2>&1; then
+		bad "negative control 6 failed: missing v101 recheck marker was accepted"
+	else
+		ok "negative control 6 rejected missing v101 recheck marker"
 	fi
 
 	rm -rf -- "$tmp_base"
