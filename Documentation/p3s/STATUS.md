@@ -13,18 +13,18 @@
 
 ✅ works · 🟡 partial or opt-in · ⚪ not measured · 🔴 not working
 
-Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build `v103` (`main` `4e96a5b7b`, `#247`/`#248` flashed `2026-12-17T18:46Z`, `boot.img`/readback sha256 `d6b6ddca...d448`, `7.3.0-p3s-rescue #1 SMP PREEMPT 1797529990`, power-off [#244](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/244) owner test PASS `2026-12-17T19:33Z` on `v103`; prior `v102` flashed `2026-12-17T15:34Z` owner test failed), docs re-measured on `main` at `4e96a5b7b` (newest measurement row `#225` v101 wake soak; older than `main` HEAD; docs-only since, 2026-12-17). Results do not transfer to other units or models.
+Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build `v103` (`main` `4e96a5b7b`, `#247`/`#248` flashed `2026-12-17T18:46Z`, `boot.img`/readback sha256 `d6b6ddca...d448`, `7.3.0-p3s-rescue #1 SMP PREEMPT 1797529990`, power-off [#244](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/244) owner test PASS `2026-12-17T19:33Z` on `v103`; prior `v102` flashed `2026-12-17T15:34Z` owner test failed), docs re-measured on `main` at `3314d6d79` (newest measurement row `#244`/`#221`/`#143` `v103` cold-boot/RTC cycle; older than `main` HEAD; docs/host-test only since, 2026-12-17). Results do not transfer to other units or models.
 
 ## 🧱 Core
 
 | | Area | State | Open |
 |---|---|---|---|
-| ✅ | Boot, storage | Boots Debian from `userdata`; 3 warm boots, UFS read/write stress passed; power-off PASS on `v103` (owner test 2026-12-17, [#244](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/244)) | Cold boot (power cycle, [#221](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/221)) |
+| ✅ | Boot, storage | Boots Debian from `userdata`; 3 warm boots, UFS read/write stress passed; 1 power-cycle cold boot on `v103` (owner-triggered power-off `2026-12-17T19:33Z` stayed off, manual power-key boot `19:34:28Z` into Debian, boot `52bbb5e0`, [#221](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/221), [#244](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/244)) | |
 | ✅ | USB, SSH | NCM and RNDIS gadget, key-only SSH; `dwc3` role switch (`device`↔`host`) & `max77705` Type-C/PD sink measured | Host-mode device enumeration, PD contract renegotiation ([#217](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/217)) |
 | ✅ | Battery, charger | Fuel gauge 99 % (Full), 4.38 V, 29.6 °C; charger online | Unplugged behaviour (battery-only discharge, charger detach/re-attach, PD renegotiation, [#223](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/223)) |
 | ✅ | Power key | Wake from blank measured | |
 | ⚪ | Volume keys | `gpio-keys` (`event2`, keys 114–115, IRQ 96–97) registered, 0 IRQs; physical press not measured | Physical press pending owner ([#188](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/188)) |
-| 🟡 | RTC | `rtc0`, warm reboot drift 0 s and 1 s | Cold start |
+| ✅ | RTC | `rtc0` `hctosys`, warm reboot drift 0 s / −1 s ([#143](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/143)), cold power-off persistence measured via [#244](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/244) owner cycle (`rtc0` monotonic across PMIC-off, `hctosys` `19:34:14Z`, `v103` drift `<= 1 s`) | RTC alarm wake only on unmerged `fix/suspend-148` ([#143](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/143)) |
 | 🟡 | Thermal | 4 SoC zones 41–43 °C idle; GPU devfreq cooling (`82.875–130 MHz`, `85/95 °C` passive) | CPUFreq / CPU cooling (no CPU OPPs or Exynos 2100 ACPM DVFS IDs, #203) |
 | 🔴 | Suspend | Not supported, deferred by owner | |
 
