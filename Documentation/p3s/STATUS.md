@@ -13,7 +13,7 @@
 
 ✅ works · 🟡 partial or opt-in · ⚪ not measured · 🔴 not working
 
-Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build v101 (`4344e7a28`), docs re-measured on `main` at `fff81b31e` (older than `main` HEAD; rootfs/host-test only since, 2026-12-16). Results do not transfer to other units or models.
+Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build v101 (`4344e7a28`), docs re-measured on `main` at `e2fb266fb` (newest measurement row `#234`; older than `main` HEAD; rootfs/host-test only since, 2026-12-17). Results do not transfer to other units or models.
 
 ## 🧱 Core
 
@@ -23,7 +23,7 @@ Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel
 | ✅ | USB, SSH | NCM and RNDIS gadget, key-only SSH; `dwc3` role switch (`device`↔`host`) & `max77705` Type-C/PD sink measured | Host-mode device enumeration, PD contract renegotiation ([#217](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/217)) |
 | ✅ | Battery, charger | Fuel gauge 99 % (Full), 4.38 V, 29.6 °C; charger online | Unplugged behaviour (battery-only discharge, charger detach/re-attach, PD renegotiation, [#223](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/223)) |
 | ✅ | Power key | Wake from blank measured | |
-| ⚪ | Volume keys | `gpio-keys` (`event2`, keys 114–115, IRQ 96–97) registered, 0 IRQs; physical press not measured | |
+| ⚪ | Volume keys | `gpio-keys` (`event2`, keys 114–115, IRQ 96–97) registered, 0 IRQs; physical press not measured | Physical press pending owner ([#188](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/188)) |
 | 🟡 | RTC | `rtc0`, warm reboot drift 0 s and 1 s | Cold start |
 | 🟡 | Thermal | 4 SoC zones 41–43 °C idle; GPU devfreq cooling (`82.875–130 MHz`, `85/95 °C` passive) | CPUFreq / CPU cooling (no CPU OPPs or Exynos 2100 ACPM DVFS IDs, #203) |
 | 🔴 | Suspend | Not supported, deferred by owner | |
