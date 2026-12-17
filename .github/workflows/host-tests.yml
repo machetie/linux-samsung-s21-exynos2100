@@ -111,6 +111,7 @@ jobs:
             test-verify-sound-guard.sh
             test-volume-keys-audit.sh
             test-wake-log.sh
+            test-wake-soak-v101-audit.sh
             test-wlan-accept.sh
             test-wlan-fw-audit.sh
             test-wlan-regdom.sh
