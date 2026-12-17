@@ -1707,6 +1707,17 @@ else
 	bad "test-light-calib-audit.sh missing, not executable, or invalid syntax"
 fi
 
+section "GPU row documented-limit audit (#234)"
+if [ -x "${SCRIPT_DIR}/test-gpu-row-audit.sh" ] && sh -n "${SCRIPT_DIR}/test-gpu-row-audit.sh"; then
+	if "${SCRIPT_DIR}/test-gpu-row-audit.sh" >/dev/null 2>&1; then
+		ok "test-gpu-row-audit.sh passed (RESCUE_GPU_AUTO=0 and stage-0 opt-in preserved; p3s-gpu-init.service default-on documented)"
+	else
+		bad "test-gpu-row-audit.sh failed"
+	fi
+else
+	bad "test-gpu-row-audit.sh missing, not executable, or invalid syntax"
+fi
+
 section "Backlight HBM documented-limit audit (#207)"
 if [ -x "${SCRIPT_DIR}/test-backlight-hbm-audit.sh" ] && sh -n "${SCRIPT_DIR}/test-backlight-hbm-audit.sh"; then
 	if "${SCRIPT_DIR}/test-backlight-hbm-audit.sh" >/dev/null 2>&1; then

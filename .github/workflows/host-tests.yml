@@ -83,6 +83,7 @@ jobs:
             test-fingerprint-audit.sh
             test-gpu-accept.sh
             test-gpu-init.sh
+            test-gpu-row-audit.sh
             test-gps-nfc-audit.sh
             test-haptic-audit.sh
             test-harx-inspect.sh
