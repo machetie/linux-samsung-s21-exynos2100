@@ -113,6 +113,12 @@ struct cpboot_toc_entry {
 #define CPBOOT_IRQ_CP2AP_ACTIVE		3
 #define CPBOOT_IRQ_CP2AP_WAKELOCK	8
 #define CPBOOT_IRQ_CP2AP_RATMODE	9
+#define CPBOOT_MBOX_RX_UNMASK \
+	(BIT(CPBOOT_MBOX_RX_SHIFT + CPBOOT_IRQ_CP2AP_MSG) | \
+	 BIT(CPBOOT_MBOX_RX_SHIFT + CPBOOT_IRQ_CP2AP_STATUS) | \
+	 BIT(CPBOOT_MBOX_RX_SHIFT + CPBOOT_IRQ_CP2AP_ACTIVE) | \
+	 BIT(CPBOOT_MBOX_RX_SHIFT + CPBOOT_IRQ_CP2AP_WAKELOCK) | \
+	 BIT(CPBOOT_MBOX_RX_SHIFT + CPBOOT_IRQ_CP2AP_RATMODE))
 
 /* SHMEM_IPC layout inside cp_rmem1 (+0x000000, 8 MiB). */
 #define CPBOOT_SHMEM_CP_SIZE		0x0d000000U
@@ -398,12 +404,14 @@ static int cpboot_smc_rmw_ctrl(unsigned long reg, u32 mask, u32 val)
 	return 0;
 }
 
+static void cpboot_mbox_ring(struct exynos_cpboot *cp, u32 int_num);
+
 static int cpboot_pmu_wait_bits(struct regmap *pmu, u32 off, u32 mask, u32 want)
 {
 	u32 val = 0;
 	int ret, i;
 
-	for (i = 0; i < 200000; i++) {
+	for (i = 0; i < 500000; i++) {
 		ret = regmap_read(pmu, off, &val);
 		if (ret)
 			return ret;
@@ -416,6 +424,7 @@ static int cpboot_pmu_wait_bits(struct regmap *pmu, u32 off, u32 mask, u32 want)
 
 static int cpboot_pmu_cp_init(struct exynos_cpboot *cp)
 {
+	u32 cfg = 0;
 	int ret;
 
 	ret = cpboot_smc_rmw_ctrl(CPBOOT_CTRL_S, BIT(3), BIT(3));
@@ -433,10 +442,24 @@ static int cpboot_pmu_cp_init(struct exynos_cpboot *cp)
 
 	udelay(0x118);
 
+	ret = cpboot_smc_rmw_ctrl(CPBOOT_CTRL_NS, BIT(5) | BIT(4), BIT(5));
+	if (ret)
+		return ret;
+
 	ret = regmap_update_bits(cp->pmu, CPBOOT_PMU_CP_OUT,
 				 BIT(16) | BIT(22), BIT(22));
 	if (ret)
 		return ret;
+
+	/* Guarantee a 0->1 edge if CP_CONFIG remained high after a fault. */
+	if (!regmap_read(cp->pmu, CPBOOT_PMU_CP_CONFIG, &cfg) &&
+	    (cfg & BIT(0))) {
+		ret = regmap_update_bits(cp->pmu, CPBOOT_PMU_CP_CONFIG,
+					 BIT(0), 0);
+		if (ret)
+			return ret;
+		udelay(10);
+	}
 
 	ret = regmap_update_bits(cp->pmu, CPBOOT_PMU_CP_CONFIG, BIT(0), BIT(0));
 	if (ret)
@@ -447,12 +470,25 @@ static int cpboot_pmu_cp_init(struct exynos_cpboot *cp)
 	if (ret)
 		return ret;
 
-	return cpboot_pmu_wait_bits(cp->pmu, CPBOOT_PMU_CP_IN, BIT(4), BIT(4));
+	ret = cpboot_pmu_wait_bits(cp->pmu, CPBOOT_PMU_CP_IN, BIT(4), BIT(4));
+	if (ret)
+		return ret;
+
+	return regmap_update_bits(cp->pmu, CPBOOT_PMU_CP_INT_EN, BIT(3), BIT(3));
 }
 
 static int cpboot_pmu_cp_reset_assert(struct exynos_cpboot *cp)
 {
 	int ret;
+
+	if (cp->mbox_base) {
+		cpboot_mbox_ring(cp, CPBOOT_INT_AP2CP_WAKEUP);
+		msleep(10);
+	}
+
+	ret = cpboot_smc_rmw_ctrl(CPBOOT_CTRL_NS, BIT(5) | BIT(4), BIT(5));
+	if (ret)
+		return ret;
 
 	ret = regmap_update_bits(cp->pmu, CPBOOT_PMU_CP_OUT, BIT(16), 0);
 	if (ret)
@@ -804,8 +840,7 @@ static void cpboot_mbox_ring(struct exynos_cpboot *cp, u32 int_num)
 static void cpboot_mbox_init_hw(struct exynos_cpboot *cp)
 {
 	writel(CPBOOT_MBOX_RX_MASK, cp->mbox_base + CPBOOT_MBOX_INTCR0);
-	writel(~BIT(CPBOOT_MBOX_RX_SHIFT + CPBOOT_IRQ_CP2AP_MSG) &
-	       CPBOOT_MBOX_RX_MASK,
+	writel(~CPBOOT_MBOX_RX_UNMASK & CPBOOT_MBOX_RX_MASK,
 	       cp->mbox_base + CPBOOT_MBOX_INTMR0);
 }
 
@@ -1198,12 +1233,25 @@ static void cpboot_zero_pktproc_hdr(struct exynos_cpboot *cp)
 	iounmap(io);
 }
 
+static void cpboot_ipc_set_kerneltime(void __iomem *base)
+{
+	struct timespec64 ts;
+
+	ktime_get_real_ts64(&ts);
+	writel(lower_32_bits((u64)ts.tv_sec),
+	       base + CPBOOT_MBOX_AP2CP_KTIME_SEC);
+	writel((u32)(ts.tv_nsec / 1000L),
+	       base + CPBOOT_MBOX_AP2CP_KTIME_USEC);
+	wmb();
+}
+
 static void cpboot_ipc_init_cmsg(void __iomem *base, unsigned int ds_det,
 				 const struct cpboot_clk_tables *ct)
 {
 	u32 ap_status = 0;
 
 	cpboot_zero_io(base, 0, CPBOOT_CLK_TABLE_BASE);
+	cpboot_zero_io(base, CPBOOT_SRINFO_OFF, CPBOOT_SRINFO_SIZE);
 	writel(CPBOOT_MEM_BOOT_MAGIC, base + CPBOOT_IPC_MAGIC_OFF);
 	writel(1, base + CPBOOT_IPC_ACCESS_OFF);
 
@@ -1214,6 +1262,7 @@ static void cpboot_ipc_init_cmsg(void __iomem *base, unsigned int ds_det,
 	writel(CPBOOT_CAP_BASE, base + CPBOOT_OFF_CAP_PTR);
 
 	cpboot_ipc_write_clk_table(base, ct);
+	cpboot_ipc_set_kerneltime(base);
 
 	ap_status = ((ds_det & CPBOOT_SBI_DS_DET_MASK) <<
 		     CPBOOT_SBI_DS_DET_SHIFT);
@@ -2179,6 +2228,7 @@ static int cpboot_handle_cp2ap_cmd(struct exynos_cpboot *cp,
 			cpboot_ipc_rmw_status(ipc_base,
 					      CPBOOT_SBI_PDA_ACTIVE_SHIFT,
 					      CPBOOT_SBI_PDA_ACTIVE_MASK, 1);
+			cpboot_ipc_set_kerneltime(ipc_base);
 			cpboot_ipc_rmw_status(ipc_base,
 					      CPBOOT_SBI_LCD_STATUS_SHIFT,
 					      CPBOOT_SBI_LCD_STATUS_MASK, 1);
@@ -2218,6 +2268,15 @@ static irqreturn_t cpboot_mbox_irq_thread(int irq, void *data)
 		}
 		if (READ_ONCE(cp->sbd.enabled))
 			queue_work(system_unbound_wq, &cp->sbd.rx_work);
+	}
+
+	if ((bits & (BIT(CPBOOT_IRQ_CP2AP_STATUS) |
+		     BIT(CPBOOT_IRQ_CP2AP_ACTIVE) |
+		     BIT(CPBOOT_IRQ_CP2AP_WAKELOCK) |
+		     BIT(CPBOOT_IRQ_CP2AP_RATMODE))) && ipc_base) {
+		rmb();
+		dev_info_ratelimited(cp->dev, "CP2AP mbox bits=%#x status=%#x\n",
+				     bits, readl(ipc_base + CPBOOT_MBOX_CP2AP_STATUS));
 	}
 
 	atomic64_inc(&cp->mbox_seq);

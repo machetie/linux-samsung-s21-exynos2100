@@ -123,10 +123,14 @@ check_repo() {
 	   grep -q 'cpboot_ipc_write_clk_table' "$drv" && \
 	   grep -q 'cpboot_ipc_check_cp_caps' "$drv" && \
 	   grep -q 'cpboot_ipc_init_legacy' "$drv" && \
+	   grep -q 'cpboot_ipc_set_kerneltime' "$drv" && \
+	   grep -q 'CPBOOT_SRINFO_SIZE' "$drv" && \
+	   grep -q 'CPBOOT_MBOX_RX_UNMASK' "$drv" && \
+	   grep -A 15 'static int cpboot_pmu_cp_reset_assert' "$drv" | grep -q 'CPBOOT_INT_AP2CP_WAKEUP' && \
 	   grep -A 10 'static irqreturn_t cpboot_reset_req_irq' "$drv" | grep -q 'disable_irq_nosync'; then
-		ok "exynos-cpboot.c implements ECT CT0, capability checks, legacy init, and RESET_REQ mask"
+		ok "exynos-cpboot.c implements ECT CT0, capability checks, legacy/srinfo/ktime init, wakeup reset, and RESET_REQ mask"
 	else
-		bad "exynos-cpboot.c missing ECT CT0, capability check, legacy init, or RESET_REQ mask"
+		bad "exynos-cpboot.c missing ECT CT0, capability check, legacy/srinfo/ktime init, wakeup reset, or RESET_REQ mask"
 	fi
 
 	if python3 - "$drv" <<'PYEOF'; then
@@ -269,6 +273,16 @@ run_negative_controls() {
 		bad "negative control 7 failed: unmasked RESET_REQ handler was accepted"
 	else
 		ok "negative control 7 rejected unmasked RESET_REQ handler"
+	fi
+
+	# Case 8: AP2CP_WAKEUP removed from cpboot_pmu_cp_reset_assert
+	case8="${tmp_base}/case8"
+	make_fixture_repo "$case8"
+	sed -i 's/CPBOOT_INT_AP2CP_WAKEUP/0/' "${case8}/drivers/soc/samsung/exynos-cpboot.c"
+	if "$SCRIPT_PATH" --repo "$case8" --no-self-test >/dev/null 2>&1; then
+		bad "negative control 8 failed: missing AP2CP_WAKEUP on reset assert was accepted"
+	else
+		ok "negative control 8 rejected missing AP2CP_WAKEUP on reset assert"
 	fi
 
 	rm -rf -- "$tmp_base"
@@ -475,7 +489,7 @@ struct dev_attr_wrap { struct attribute attr; };
 #define smp_rmb() do {} while (0)
 #define udelay(u) do {} while (0)
 #define msleep(m) do {} while (0)
-#define ktime_get_real_ts64(ts) do { (ts)->tv_sec = 0; (ts)->tv_nsec = 0; } while (0)
+#define ktime_get_real_ts64(ts) do { (ts)->tv_sec = mock_ktime_sec; (ts)->tv_nsec = mock_ktime_nsec; } while (0)
 #define dev_info(d, fmt, ...) ((void)(d))
 #define dev_warn(d, fmt, ...) ((void)(d))
 #define dev_err(d, fmt, ...) ((void)(d))
@@ -545,8 +559,13 @@ static inline void memcpy_toio(volatile void __iomem *to, const void *from, size
 
 extern bool mock_capable_admin;
 extern u32 mock_cp_status;
+extern u32 mock_cp_config;
+extern u32 mock_cp_int_en;
+extern int mock_cp_config_pulses;
 extern u32 mock_cp_ctrl_s;
 extern u32 mock_cp_ctrl_ns;
+extern s64 mock_ktime_sec;
+extern long mock_ktime_nsec;
 extern int mock_smc_auth_calls;
 extern unsigned long mock_last_smc_id;
 extern unsigned long mock_last_a1;
@@ -571,6 +590,7 @@ static inline bool capable(int cap) { (void)cap; return mock_capable_admin; }
 static inline int regmap_read(struct regmap *r, u32 off, u32 *val)
 {
 	(void)r;
+	if (off == 0x3900U) { *val = mock_cp_config; return 0; }
 	if (off == 0x3904U) { *val = mock_cp_status; return 0; }
 	*val = 0xffffffffU;
 	return 0;
@@ -578,8 +598,16 @@ static inline int regmap_read(struct regmap *r, u32 off, u32 *val)
 static inline int regmap_update_bits(struct regmap *r, u32 off, u32 mask, u32 val)
 {
 	(void)r;
-	if (off == 0x3900U && (val & 1U)) mock_cp_status |= 1U;
-	if (off == 0x3900U && !(val & mask)) mock_cp_status &= ~1U;
+	if (off == 0x3900U) {
+		u32 prev = mock_cp_config;
+		mock_cp_config = (mock_cp_config & ~mask) | (val & mask);
+		if (!(prev & 1U) && (mock_cp_config & 1U))
+			mock_cp_config_pulses++;
+		if (val & 1U) mock_cp_status |= 1U;
+		if (!(val & mask)) mock_cp_status &= ~1U;
+	}
+	if (off == 0x3944U)
+		mock_cp_int_en = (mock_cp_int_en & ~mask) | (val & mask);
 	return 0;
 }
 static inline void __iomem *ioremap_wc(phys_addr_t phys, size_t sz)
@@ -651,8 +679,13 @@ HEOF
 
 bool mock_capable_admin = true;
 u32 mock_cp_status = 0;
+u32 mock_cp_config = 0;
+u32 mock_cp_int_en = 0;
+int mock_cp_config_pulses = 0;
 u32 mock_cp_ctrl_s = 0;
 u32 mock_cp_ctrl_ns = 0;
+s64 mock_ktime_sec = 0;
+long mock_ktime_nsec = 0;
 int mock_smc_auth_calls = 0;
 unsigned long mock_last_smc_id = 0;
 unsigned long mock_last_a1 = 0;
@@ -939,9 +972,16 @@ static void run_post_handshake_tests(void)
 	assert(cp.clk_tables.tables[2].freqs_khz[15] == 2000000U);
 
 	*pktproc_hdr = 0xdeadbeefU;
+	memset(ipc_base + CPBOOT_SRINFO_OFF, 0xff, CPBOOT_SRINFO_SIZE);
+	mock_ktime_sec = 1797600000LL;
+	mock_ktime_nsec = 123456789L;
 	cpboot_ipc_init_cmsg(ipc_base, cp.ds_det, &cp.clk_tables);
 	cpboot_zero_pktproc_hdr(&cp);
 	assert(*pktproc_hdr == 0U);
+	assert(readl(ipc_base + CPBOOT_SRINFO_OFF) == 0U);
+	assert(readl(ipc_base + CPBOOT_SRINFO_OFF + CPBOOT_SRINFO_SIZE - 4U) == 0U);
+	assert(readl(ipc_base + CPBOOT_MBOX_AP2CP_KTIME_SEC) == 1797600000U);
+	assert(readl(ipc_base + CPBOOT_MBOX_AP2CP_KTIME_USEC) == 123456U);
 	assert(readl(ipc_base + CPBOOT_CLK_TABLE_BASE) == CPBOOT_CLK_TABLE_MAGIC);
 	assert(readl(ipc_base + CPBOOT_CLK_TABLE_BASE + 4U) == 3U);
 	/* MIF count + ascending entries right after 3 table_info entries (+0x220) */
@@ -974,10 +1014,12 @@ static void run_post_handshake_tests(void)
 	assert(cpboot_handle_cp2ap_cmd(&cp, ipc_base, CPBOOT_CMD_PHONE_START) == -EPROTO);
 	assert(readl(ipc_base + CPBOOT_MBOX_AP2CP_MSG) == 0U);
 
-	/* 10. PHONE_START clears legacy ring, sets IPC_MAGIC + LCD_STATUS, sends INIT_END */
+	/* 10. PHONE_START clears legacy ring, sets IPC_MAGIC + ktime + LCD_STATUS, sends INIT_END */
 	writel(0x1234U, ipc_base + CPBOOT_LEGACY_RING_OFF);
 	writel(0x5678U, ipc_base + CPBOOT_LEGACY_RING_OFF + 0x10U);
 	writel(0x00000001U, ipc_base + CPBOOT_CAP_CP0_OFF);
+	mock_ktime_sec = 1797600123LL;
+	mock_ktime_nsec = 654321000L;
 	memset(mock_mbox, 0, sizeof(mock_mbox));
 	assert(cpboot_handle_cp2ap_cmd(&cp, ipc_base, CPBOOT_CMD_PHONE_START) == 0);
 	assert(cp.cap_valid);
@@ -985,6 +1027,8 @@ static void run_post_handshake_tests(void)
 	assert(readl(ipc_base + CPBOOT_LEGACY_RING_OFF + 0x10U) == 0U);
 	assert(readl(ipc_base + CPBOOT_IPC_MAGIC_OFF) == CPBOOT_MEM_IPC_MAGIC);
 	assert(readl(ipc_base + CPBOOT_IPC_ACCESS_OFF) == 1U);
+	assert(readl(ipc_base + CPBOOT_MBOX_AP2CP_KTIME_SEC) == 1797600123U);
+	assert(readl(ipc_base + CPBOOT_MBOX_AP2CP_KTIME_USEC) == 654321U);
 	assert((readl(ipc_base + CPBOOT_MBOX_AP2CP_STATUS) >> CPBOOT_SBI_LCD_STATUS_SHIFT) & 1U);
 	assert(readl(ipc_base + CPBOOT_MBOX_AP2CP_MSG) == CPBOOT_CMD2INT(CPBOOT_CMD_INIT_END));
 	assert(readl(mock_mbox + CPBOOT_MBOX_INTGR0 + CPBOOT_MBOX_TX_OFF) ==
@@ -1003,6 +1047,33 @@ static void run_post_handshake_tests(void)
 	assert(atomic_read(&cp.reset_req_cnt) == 2);
 	cpboot_disable_irqs(&cp);
 	assert(mock_disable_irq_calls == 0);
+
+	/* 12. Mailbox HW init unmasks MSG/STATUS/ACTIVE/WAKELOCK/RATMODE */
+	cp.mbox_base = mock_mbox;
+	memset(mock_mbox, 0, sizeof(mock_mbox));
+	cpboot_mbox_init_hw(&cp);
+	assert(readl(mock_mbox + CPBOOT_MBOX_INTMR0) ==
+	       (~CPBOOT_MBOX_RX_UNMASK & CPBOOT_MBOX_RX_MASK));
+
+	/* 13. PMU init pulses sticky CP_CONFIG BIT(0) and enables CP_INT_EN BIT(3) */
+	cp.pmu = (struct regmap *)0x1;
+	mock_cp_status = 0U;
+	mock_cp_config = BIT(0);
+	mock_cp_int_en = 0U;
+	mock_cp_ctrl_ns = BIT(4);
+	mock_cp_config_pulses = 0;
+	assert(cpboot_pmu_cp_init(&cp) == 0);
+	assert(mock_cp_config_pulses == 1);
+	assert((mock_cp_ctrl_ns & (BIT(5) | BIT(4))) == BIT(5));
+	assert(mock_cp_int_en & BIT(3));
+	assert(mock_cp_status & BIT(0));
+
+	/* 14. PMU reset assert rings AP2CP_WAKEUP before clearing CP_CONFIG */
+	memset(mock_mbox, 0, sizeof(mock_mbox));
+	assert(cpboot_pmu_cp_reset_assert(&cp) == 0);
+	assert(readl(mock_mbox + CPBOOT_MBOX_INTGR0 + CPBOOT_MBOX_TX_OFF) ==
+	       BIT(CPBOOT_INT_AP2CP_WAKEUP));
+	assert(!(mock_cp_status & BIT(0)));
 }
 CEOF
 
