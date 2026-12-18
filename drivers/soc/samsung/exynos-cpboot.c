@@ -164,6 +164,8 @@ struct cpboot_toc_entry {
 #define CPBOOT_MBOX_AP2CP_KTIME_USEC	(CPBOOT_CMSG_BASE + 0x3cU)
 
 /* ap2cp_united_status bitfields. */
+#define CPBOOT_SBI_AP_WAKEUP_SHIFT	0
+#define CPBOOT_SBI_AP_WAKEUP_MASK	0x1U
 #define CPBOOT_SBI_AP_STATUS_SHIFT	1
 #define CPBOOT_SBI_AP_STATUS_MASK	0xfU
 #define CPBOOT_SBI_PDA_ACTIVE_SHIFT	5
@@ -1623,8 +1625,11 @@ static int cpboot_sbd_tx_slot(struct cpboot_sbd_ch *ch, const void *buf,
 	ch->tx_frames++;
 	spin_unlock_irqrestore(&sbd->tx_lock, flags);
 
+	cpboot_ipc_rmw_status(sbd->base, CPBOOT_SBI_AP_WAKEUP_SHIFT,
+			      CPBOOT_SBI_AP_WAKEUP_MASK, 1);
 	writel(CPBOOT_MASK_INT_VALID | CPBOOT_MASK_SEND_DATA,
 	       sbd->base + CPBOOT_MBOX_AP2CP_MSG);
+	cpboot_mbox_ring(sbd->cp, CPBOOT_INT_AP2CP_WAKEUP);
 	cpboot_mbox_ring(sbd->cp, CPBOOT_INT_AP2CP_MSG);
 	return 0;
 }
@@ -2223,6 +2228,9 @@ static int cpboot_handle_cp2ap_cmd(struct exynos_cpboot *cp,
 							   &cp->clk_tables);
 			cpboot_ipc_init_legacy(ipc_base);
 			cpboot_ipc_rmw_status(ipc_base,
+					      CPBOOT_SBI_AP_WAKEUP_SHIFT,
+					      CPBOOT_SBI_AP_WAKEUP_MASK, 1);
+			cpboot_ipc_rmw_status(ipc_base,
 					      CPBOOT_SBI_AP_STATUS_SHIFT,
 					      CPBOOT_SBI_AP_STATUS_MASK, 1);
 			cpboot_ipc_rmw_status(ipc_base,
@@ -2233,6 +2241,8 @@ static int cpboot_handle_cp2ap_cmd(struct exynos_cpboot *cp,
 					      CPBOOT_SBI_LCD_STATUS_SHIFT,
 					      CPBOOT_SBI_LCD_STATUS_MASK, 1);
 			cpboot_ipc_send_cmd(cp, ipc_base, CPBOOT_CMD_INIT_END);
+			cpboot_mbox_ring(cp, CPBOOT_INT_AP2CP_ACTIVE);
+			cpboot_mbox_ring(cp, CPBOOT_INT_AP2CP_WAKEUP);
 			cpboot_mbox_ring(cp, CPBOOT_INT_AP2CP_LCD_STATUS);
 		}
 		return 0;
