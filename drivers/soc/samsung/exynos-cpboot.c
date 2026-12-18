@@ -407,6 +407,7 @@ static int cpboot_smc_rmw_ctrl(unsigned long reg, u32 mask, u32 val)
 }
 
 static void cpboot_mbox_ring(struct exynos_cpboot *cp, u32 int_num);
+static bool cpboot_pmu_is_powered(struct exynos_cpboot *cp);
 
 static int cpboot_pmu_wait_bits(struct regmap *pmu, u32 off, u32 mask, u32 want)
 {
@@ -483,7 +484,7 @@ static int cpboot_pmu_cp_reset_assert(struct exynos_cpboot *cp)
 {
 	int ret;
 
-	if (cp->mbox_base) {
+	if (cp->mbox_base && cpboot_pmu_is_powered(cp)) {
 		cpboot_mbox_ring(cp, CPBOOT_INT_AP2CP_WAKEUP);
 		msleep(10);
 	}
@@ -2474,7 +2475,8 @@ static ssize_t cp_power_store(struct device *dev, struct device_attribute *attr,
 	mutex_lock(&cp->lock);
 	if (cmd == 0) {
 		cpboot_disable_irqs(cp);
-		writel(0, cp->ap2cp_cfg);
+		if (cpboot_pmu_is_powered(cp))
+			writel(0, cp->ap2cp_cfg);
 		ret = cpboot_pmu_cp_reset_assert(cp);
 		cp->power_state = 0;
 		cp->init_start_seen = false;

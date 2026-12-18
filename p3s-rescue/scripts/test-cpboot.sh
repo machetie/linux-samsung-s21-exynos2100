@@ -1074,6 +1074,27 @@ static void run_post_handshake_tests(void)
 	assert(readl(mock_mbox + CPBOOT_MBOX_INTGR0 + CPBOOT_MBOX_TX_OFF) ==
 	       BIT(CPBOOT_INT_AP2CP_WAKEUP));
 	assert(!(mock_cp_status & BIT(0)));
+
+	/* 15. cp_power=0 skips ap2cp_cfg/WAKEUP when unpowered, writes when powered */
+	{
+		u32 mock_ap2cp_cfg = 0xdeadbeefU;
+
+		cp.sbd.enabled = false;
+		cp.ap2cp_cfg = &mock_ap2cp_cfg;
+		memset(mock_mbox, 0, sizeof(mock_mbox));
+		assert(write_pwr_attr(&cp, "0") == 1);
+		assert(mock_ap2cp_cfg == 0xdeadbeefU);
+		assert(readl(mock_mbox + CPBOOT_MBOX_INTGR0 + CPBOOT_MBOX_TX_OFF) == 0U);
+
+		mock_cp_status = BIT(0);
+		mock_ap2cp_cfg = 1U;
+		memset(mock_mbox, 0, sizeof(mock_mbox));
+		assert(write_pwr_attr(&cp, "0") == 1);
+		assert(mock_ap2cp_cfg == 0U);
+		assert(readl(mock_mbox + CPBOOT_MBOX_INTGR0 + CPBOOT_MBOX_TX_OFF) ==
+		       BIT(CPBOOT_INT_AP2CP_WAKEUP));
+		assert(!(mock_cp_status & BIT(0)));
+	}
 }
 CEOF
 
