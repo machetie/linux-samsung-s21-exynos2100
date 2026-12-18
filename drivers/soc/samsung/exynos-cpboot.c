@@ -123,6 +123,8 @@ struct cpboot_toc_entry {
 
 #define CPBOOT_IPC_MAGIC_OFF		0x0000U
 #define CPBOOT_IPC_ACCESS_OFF		0x0004U
+#define CPBOOT_LEGACY_RING_OFF		0x0010U
+#define CPBOOT_LEGACY_RING_SIZE		0x0020U
 #define CPBOOT_OFF_CMSG_PTR		0x0060U
 #define CPBOOT_OFF_SRINFO_PTR		0x0064U
 #define CPBOOT_OFF_CLK_PTR		0x0068U
@@ -130,9 +132,20 @@ struct cpboot_toc_entry {
 #define CPBOOT_OFF_CAP_PTR		0x0070U
 
 #define CPBOOT_CAP_BASE			0x00a0U
+#define CPBOOT_CAP_AP0_OFF		(CPBOOT_CAP_BASE + 0x00U)
+#define CPBOOT_CAP_CP0_OFF		(CPBOOT_CAP_BASE + 0x04U)
+#define CPBOOT_CAP_AP1_OFF		(CPBOOT_CAP_BASE + 0x08U)
+#define CPBOOT_CAP_CP1_OFF		(CPBOOT_CAP_BASE + 0x0cU)
 #define CPBOOT_CMSG_BASE		0x00c0U
 #define CPBOOT_CLK_TABLE_BASE		0x0200U
 #define CPBOOT_SBD_HDR_OFF		0x0800U
+#define CPBOOT_CLK_TABLE_SIZE		(CPBOOT_SBD_HDR_OFF - CPBOOT_CLK_TABLE_BASE)
+#define CPBOOT_CLK_TABLE_MAGIC		0x00305443U
+#define CPBOOT_CLK_MAX_TABLES		3U
+#define CPBOOT_CLK_MAX_LEVELS		16U
+#define CPBOOT_ECT_MAGIC		0x41524150U
+#define CPBOOT_ECT_MAX_SIZE		(1024U * 1024U)
+#define CPBOOT_PKTPROC_HDR_ZERO_SZ	4096U
 #define CPBOOT_SRINFO_OFF		0xf800U
 #define CPBOOT_SRINFO_SIZE		0x0800U
 #define CPBOOT_SBD_DATA_OFF		0x10000U
@@ -294,6 +307,17 @@ struct cpboot_sbd {
 	struct cpboot_rmnet_dev rmnet[CPBOOT_SBD_NUM_NETDEVS];
 };
 
+struct cpboot_clk_table_entry {
+	char shm_name[4];
+	u32 count;
+	u32 freqs_khz[CPBOOT_CLK_MAX_LEVELS];
+};
+
+struct cpboot_clk_tables {
+	u32 num_tables;
+	struct cpboot_clk_table_entry tables[CPBOOT_CLK_MAX_TABLES];
+};
+
 struct exynos_cpboot {
 	struct device *dev;
 	void __iomem *ap2cp_cfg;
@@ -305,6 +329,7 @@ struct exynos_cpboot {
 	int reset_req_irq;
 	int cp_active_irq;
 	bool irqs_enabled;
+	atomic_t reset_req_armed;
 
 	struct mutex lock;
 	unsigned int power_state;
@@ -312,6 +337,9 @@ struct exynos_cpboot {
 	bool auto_handshake;
 	bool init_start_seen;
 	bool phone_start_seen;
+	bool cap_valid;
+	u32 ap_cap[2];
+	u32 cp_cap[2];
 
 	atomic64_t mbox_seq;
 	atomic_t mbox_irq_cnt;
@@ -320,6 +348,9 @@ struct exynos_cpboot {
 	atomic_t last_cp2ap_cmd;
 	wait_queue_head_t mbox_wq;
 
+	struct resource ect_res;
+	bool ect_res_valid;
+	struct cpboot_clk_tables clk_tables;
 	struct cpboot_rmem_dev rmem[CPBOOT_NUM_RMEM];
 	struct cpboot_sbd sbd;
 };
@@ -791,7 +822,8 @@ static void cpboot_enable_irqs(struct exynos_cpboot *cp)
 	cpboot_mbox_init_hw(cp);
 	if (cp->mbox_irq > 0)
 		enable_irq(cp->mbox_irq);
-	if (cp->reset_req_irq > 0)
+	if (cp->reset_req_irq > 0 &&
+	    atomic_cmpxchg(&cp->reset_req_armed, 0, 1) == 0)
 		enable_irq(cp->reset_req_irq);
 	if (cp->cp_active_irq > 0)
 		enable_irq(cp->cp_active_irq);
@@ -805,7 +837,8 @@ static void cpboot_disable_irqs(struct exynos_cpboot *cp)
 	cpboot_mbox_mask_all(cp);
 	if (cp->mbox_irq > 0)
 		disable_irq(cp->mbox_irq);
-	if (cp->reset_req_irq > 0)
+	if (cp->reset_req_irq > 0 &&
+	    atomic_cmpxchg(&cp->reset_req_armed, 1, 0) == 1)
 		disable_irq(cp->reset_req_irq);
 	if (cp->cp_active_irq > 0)
 		disable_irq(cp->cp_active_irq);
@@ -820,11 +853,357 @@ static void cpboot_zero_io(void __iomem *base, size_t off, size_t len)
 		writel(0, base + off + i);
 }
 
-static void cpboot_ipc_init_cmsg(void __iomem *base, unsigned int ds_det)
+static inline u32 cpboot_read_le32(const u8 *p)
+{
+	return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) |
+	       ((u32)p[3] << 24);
+}
+
+static int cpboot_ect_read_name(const u8 *buf, size_t len, size_t *off,
+				const char **name_out, u32 *val_out)
+{
+	u32 name_len;
+	size_t aligned, total;
+
+	if (len - *off < 8U)
+		return -EINVAL;
+
+	name_len = cpboot_read_le32(buf + *off);
+	if (name_len > len - *off - 8U)
+		return -EINVAL;
+
+	aligned = ((size_t)name_len + 4U) & ~3UL;
+	if (aligned > len - *off - 8U)
+		return -EINVAL;
+
+	total = 8U + aligned;
+	if (buf[*off + 4U + name_len] != '\0')
+		return -EINVAL;
+
+	*name_out = (const char *)(buf + *off + 4U);
+	*val_out = cpboot_read_le32(buf + *off + 4U + aligned);
+	*off += total;
+	return 0;
+}
+
+static int cpboot_ect_extract_domain(const u8 *dvfs, size_t dvfs_len,
+				     u32 parser_ver, u32 dom_off,
+				     const char *shm_name,
+				     struct cpboot_clk_table_entry *entry)
+{
+	size_t pos;
+	u32 mode = 1;
+	u32 num_clk, num_lvl, i;
+
+	if (dom_off >= dvfs_len || dvfs_len - dom_off < 16U)
+		return -EINVAL;
+
+	pos = (size_t)dom_off + 8U;
+	if (parser_ver > 1U) {
+		if (dvfs_len - pos < 8U)
+			return -EINVAL;
+		pos += 8U;
+		if (parser_ver != 2U) {
+			if (dvfs_len - pos < 4U)
+				return -EINVAL;
+			mode = cpboot_read_le32(dvfs + pos);
+			pos += 4U;
+		}
+	}
+
+	if (dvfs_len - pos < 8U)
+		return -EINVAL;
+	num_clk = cpboot_read_le32(dvfs + pos);
+	num_lvl = cpboot_read_le32(dvfs + pos + 4U);
+	pos += 8U;
+
+	if (mode == 1U) {
+		for (i = 0; i < num_clk; i++) {
+			u32 clen;
+			size_t caligned;
+
+			if (dvfs_len - pos < 4U)
+				return -EINVAL;
+			clen = cpboot_read_le32(dvfs + pos);
+			if (clen > dvfs_len - pos - 4U)
+				return -EINVAL;
+			caligned = ((size_t)clen + 4U) & ~3UL;
+			if (caligned > dvfs_len - pos - 4U)
+				return -EINVAL;
+			pos += 4U + caligned;
+		}
+	} else if (mode == 2U) {
+		if (num_clk > (dvfs_len - pos) / 4U)
+			return -EINVAL;
+		pos += (size_t)num_clk * 4U;
+	} else {
+		return -EINVAL;
+	}
+
+	if (!num_lvl || num_lvl > (dvfs_len - pos) / 8U)
+		return -EINVAL;
+
+	memcpy(entry->shm_name, shm_name, 4);
+	if (num_lvl <= CPBOOT_CLK_MAX_LEVELS) {
+		bool desc = cpboot_read_le32(dvfs + pos) >
+			    cpboot_read_le32(dvfs + pos + (size_t)(num_lvl - 1U) * 8U);
+
+		entry->count = num_lvl;
+		for (i = 0; i < num_lvl; i++) {
+			u32 src = desc ? (num_lvl - 1U - i) : i;
+
+			entry->freqs_khz[i] =
+				cpboot_read_le32(dvfs + pos + (size_t)src * 8U);
+		}
+	} else {
+		bool desc = cpboot_read_le32(dvfs + pos) >
+			    cpboot_read_le32(dvfs + pos + (size_t)(num_lvl - 1U) * 8U);
+
+		entry->count = CPBOOT_CLK_MAX_LEVELS;
+		for (i = 0; i < CPBOOT_CLK_MAX_LEVELS; i++) {
+			u32 idx = (u32)(((u64)i * (num_lvl - 1U)) /
+					(CPBOOT_CLK_MAX_LEVELS - 1U));
+			u32 src = desc ? (num_lvl - 1U - idx) : idx;
+
+			entry->freqs_khz[i] =
+				cpboot_read_le32(dvfs + pos + (size_t)src * 8U);
+		}
+	}
+	return 0;
+}
+
+static int cpboot_parse_ect_dvfs(const u8 *buf, size_t len,
+				 struct cpboot_clk_tables *out)
+{
+	static const struct {
+		const char *ect_name;
+		const char shm_name[4];
+	} want[CPBOOT_CLK_MAX_TABLES] = {
+		{ "MIF",    { 'M', 'I', 'F', '\0' } },
+		{ "CP_CPU", { 'C', 'P', '\0', '\0' } },
+		{ "CP",     { 'M', 'D', 'M', '\0' } },
+	};
+	bool found[CPBOOT_CLK_MAX_TABLES] = {};
+	struct cpboot_clk_tables parsed = {};
+	u32 total_size, num_hdr, num_dom, parser_ver;
+	u32 dvfs_off = 0;
+	bool dvfs_found = false;
+	const u8 *dvfs;
+	size_t off, dvfs_len;
+	u32 i;
+
+	if (!buf || !out || len < 16U)
+		return -EINVAL;
+
+	if (cpboot_read_le32(buf) != CPBOOT_ECT_MAGIC)
+		return -EINVAL;
+
+	total_size = cpboot_read_le32(buf + 8U);
+	num_hdr = cpboot_read_le32(buf + 12U);
+	if (total_size < 16U || total_size > len || !num_hdr)
+		return -EINVAL;
+
+	off = 16U;
+	for (i = 0; i < num_hdr; i++) {
+		const char *name;
+		u32 blk_off;
+
+		if (cpboot_ect_read_name(buf, total_size, &off, &name,
+					 &blk_off))
+			return -EINVAL;
+		if (!strcmp(name, "DVFS")) {
+			dvfs_off = blk_off;
+			dvfs_found = true;
+			break;
+		}
+	}
+	if (!dvfs_found || dvfs_off >= total_size ||
+	    total_size - dvfs_off < 12U)
+		return -ENOENT;
+
+	dvfs = buf + dvfs_off;
+	dvfs_len = total_size - dvfs_off;
+	parser_ver = cpboot_read_le32(dvfs);
+	num_dom = cpboot_read_le32(dvfs + 8U);
+	if (!num_dom)
+		return -ENOENT;
+
+	off = 12U;
+	for (i = 0; i < num_dom; i++) {
+		const char *dname;
+		u32 dom_off, t;
+
+		if (cpboot_ect_read_name(dvfs, dvfs_len, &off, &dname,
+					 &dom_off))
+			return -EINVAL;
+		for (t = 0; t < CPBOOT_CLK_MAX_TABLES; t++) {
+			if (!found[t] && !strcmp(dname, want[t].ect_name)) {
+				int ret = cpboot_ect_extract_domain(
+					dvfs, dvfs_len, parser_ver, dom_off,
+					want[t].shm_name, &parsed.tables[t]);
+				if (ret)
+					return ret;
+				found[t] = true;
+			}
+		}
+	}
+
+	for (i = 0; i < CPBOOT_CLK_MAX_TABLES; i++) {
+		if (!found[i])
+			return -ENOENT;
+	}
+	parsed.num_tables = CPBOOT_CLK_MAX_TABLES;
+	*out = parsed;
+	return 0;
+}
+
+static int cpboot_load_ect_tables(struct exynos_cpboot *cp)
+{
+	size_t size;
+	void __iomem *io;
+	u8 *buf;
+	int ret;
+
+	if (!cp->ect_res_valid)
+		return -ENODEV;
+
+	size = min_t(size_t, resource_size(&cp->ect_res), CPBOOT_ECT_MAX_SIZE);
+	if (size < 16U)
+		return -EINVAL;
+
+	buf = kvmalloc(size, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	io = ioremap_wc(cp->ect_res.start, size);
+	if (!io) {
+		kvfree(buf);
+		return -ENOMEM;
+	}
+	memcpy_fromio(buf, io, size);
+	iounmap(io);
+
+	ret = cpboot_parse_ect_dvfs(buf, size, &cp->clk_tables);
+	kvfree(buf);
+	if (ret) {
+		dev_warn(cp->dev, "ECT DVFS parse failed (%d)\n", ret);
+		return ret;
+	}
+
+	dev_info(cp->dev,
+		 "ECT CT0 loaded: MIF=%u (%u..%u kHz) CP=%u (%u..%u kHz) MDM=%u (%u..%u kHz)\n",
+		 cp->clk_tables.tables[0].count,
+		 cp->clk_tables.tables[0].freqs_khz[0],
+		 cp->clk_tables.tables[0].freqs_khz[cp->clk_tables.tables[0].count - 1],
+		 cp->clk_tables.tables[1].count,
+		 cp->clk_tables.tables[1].freqs_khz[0],
+		 cp->clk_tables.tables[1].freqs_khz[cp->clk_tables.tables[1].count - 1],
+		 cp->clk_tables.tables[2].count,
+		 cp->clk_tables.tables[2].freqs_khz[0],
+		 cp->clk_tables.tables[2].freqs_khz[cp->clk_tables.tables[2].count - 1]);
+	return 0;
+}
+
+static int cpboot_ipc_write_clk_table(void __iomem *base,
+				      const struct cpboot_clk_tables *ct)
+{
+	u32 data_off, t, j, n;
+
+	cpboot_zero_io(base, CPBOOT_CLK_TABLE_BASE, CPBOOT_CLK_TABLE_SIZE);
+	writel(CPBOOT_CLK_TABLE_MAGIC, base + CPBOOT_CLK_TABLE_BASE);
+
+	if (!ct || !ct->num_tables) {
+		writel(0, base + CPBOOT_CLK_TABLE_BASE + 4U);
+		wmb();
+		return -ENOENT;
+	}
+
+	n = min_t(u32, ct->num_tables, CPBOOT_CLK_MAX_TABLES);
+	data_off = CPBOOT_CLK_TABLE_BASE + 8U + n * 8U;
+	for (t = 0; t < n; t++) {
+		u32 cnt = min_t(u32, ct->tables[t].count, CPBOOT_CLK_MAX_LEVELS);
+		u32 name_le = cpboot_read_le32((const u8 *)ct->tables[t].shm_name);
+
+		if (data_off + cnt * 4U > CPBOOT_SBD_HDR_OFF)
+			return -ENOSPC;
+
+		writel(name_le, base + CPBOOT_CLK_TABLE_BASE + 8U + t * 8U);
+		writel(cnt, base + CPBOOT_CLK_TABLE_BASE + 8U + t * 8U + 4U);
+		for (j = 0; j < cnt; j++) {
+			writel(ct->tables[t].freqs_khz[j], base + data_off);
+			data_off += 4U;
+		}
+	}
+	writel(n, base + CPBOOT_CLK_TABLE_BASE + 4U);
+	wmb();
+	return 0;
+}
+
+static void cpboot_ipc_write_ap_caps(void __iomem *base, u32 cap0, u32 cap1)
+{
+	writel(cap0, base + CPBOOT_CAP_AP0_OFF);
+	writel(cap1, base + CPBOOT_CAP_AP1_OFF);
+	wmb();
+}
+
+static int cpboot_ipc_check_cp_caps(struct exynos_cpboot *cp,
+				    void __iomem *base)
+{
+	u32 cp0, cp1;
+
+	rmb();
+	cp0 = readl(base + CPBOOT_CAP_CP0_OFF);
+	cp1 = readl(base + CPBOOT_CAP_CP1_OFF);
+	cp->cp_cap[0] = cp0;
+	cp->cp_cap[1] = cp1;
+
+	if ((cp->ap_cap[0] & cp0) != cp->ap_cap[0] ||
+	    (cp->ap_cap[1] & cp1) != cp->ap_cap[1]) {
+		cp->cap_valid = false;
+		dev_err(cp->dev,
+			"CP capability mismatch: ap=[%#x,%#x] cp=[%#x,%#x]\n",
+			cp->ap_cap[0], cp->ap_cap[1], cp0, cp1);
+		return -EPROTO;
+	}
+
+	cp->cap_valid = true;
+	dev_info(cp->dev, "CP capabilities: [%#x, %#x]\n", cp0, cp1);
+	return 0;
+}
+
+static void cpboot_ipc_init_legacy(void __iomem *base)
+{
+	cpboot_zero_io(base, CPBOOT_LEGACY_RING_OFF, CPBOOT_LEGACY_RING_SIZE);
+	writel(CPBOOT_MEM_IPC_MAGIC, base + CPBOOT_IPC_MAGIC_OFF);
+	writel(1, base + CPBOOT_IPC_ACCESS_OFF);
+	wmb();
+}
+
+static void cpboot_zero_pktproc_hdr(struct exynos_cpboot *cp)
+{
+	struct cpboot_rmem_dev *ipc_rmem = &cp->rmem[CPBOOT_RMEM_IPC];
+	void __iomem *io;
+
+	if (!ipc_rmem->res_valid ||
+	    resource_size(&ipc_rmem->res) <
+	    CPBOOT_SHMEM_PKTPROC_OFF + CPBOOT_PKTPROC_HDR_ZERO_SZ)
+		return;
+
+	io = ioremap_wc(ipc_rmem->res.start + CPBOOT_SHMEM_PKTPROC_OFF,
+			CPBOOT_PKTPROC_HDR_ZERO_SZ);
+	if (!io)
+		return;
+	cpboot_zero_io(io, 0, CPBOOT_PKTPROC_HDR_ZERO_SZ);
+	wmb();
+	iounmap(io);
+}
+
+static void cpboot_ipc_init_cmsg(void __iomem *base, unsigned int ds_det,
+				 const struct cpboot_clk_tables *ct)
 {
 	u32 ap_status = 0;
 
-	cpboot_zero_io(base, 0, 0x200);
+	cpboot_zero_io(base, 0, CPBOOT_CLK_TABLE_BASE);
 	writel(CPBOOT_MEM_BOOT_MAGIC, base + CPBOOT_IPC_MAGIC_OFF);
 	writel(1, base + CPBOOT_IPC_ACCESS_OFF);
 
@@ -834,8 +1213,7 @@ static void cpboot_ipc_init_cmsg(void __iomem *base, unsigned int ds_det)
 	writel(CPBOOT_SBD_HDR_OFF, base + CPBOOT_OFF_DESC_PTR);
 	writel(CPBOOT_CAP_BASE, base + CPBOOT_OFF_CAP_PTR);
 
-	/* Write "CT0" empty clock table header. */
-	writel(0x00305443U, base + CPBOOT_CLK_TABLE_BASE);
+	cpboot_ipc_write_clk_table(base, ct);
 
 	ap_status = ((ds_det & CPBOOT_SBI_DS_DET_MASK) <<
 		     CPBOOT_SBI_DS_DET_SHIFT);
@@ -955,8 +1333,6 @@ static void cpboot_sbd_write_tables(struct cpboot_sbd *sbd)
 
 	cpboot_zero_io(sbd->base, CPBOOT_SBD_HDR_OFF,
 		       CPBOOT_SRINFO_OFF - CPBOOT_SBD_HDR_OFF);
-	writel(CPBOOT_MEM_IPC_MAGIC, sbd->base + CPBOOT_IPC_MAGIC_OFF);
-	writel(1, sbd->base + CPBOOT_IPC_ACCESS_OFF);
 
 	writel(1, sbd->base + CPBOOT_SBD_HDR_OFF + 0x00);
 	writel(CPBOOT_SBD_NUM_CH, sbd->base + CPBOOT_SBD_HDR_OFF + 0x04);
@@ -1768,6 +2144,53 @@ static const struct file_operations cpboot_rmem_fops = {
 
 /* ---------- Interrupt handlers ---------- */
 
+static int cpboot_handle_cp2ap_cmd(struct exynos_cpboot *cp,
+				   void __iomem *ipc_base, u16 cmd)
+{
+	int ret;
+
+	atomic_set(&cp->last_cp2ap_cmd, cmd);
+	if (cmd == CPBOOT_CMD_INIT_START) {
+		cp->init_start_seen = true;
+		if (cp->auto_handshake && READ_ONCE(cp->sbd.enabled)) {
+			cpboot_ipc_write_ap_caps(ipc_base, cp->ap_cap[0],
+						 cp->ap_cap[1]);
+			cpboot_sbd_write_tables(&cp->sbd);
+			cpboot_ipc_send_cmd(cp, ipc_base,
+					    CPBOOT_CMD_PIF_INIT_DONE);
+		}
+		return 0;
+	}
+
+	if (cmd == CPBOOT_CMD_PHONE_START) {
+		cp->phone_start_seen = true;
+		if (cp->auto_handshake) {
+			ret = cpboot_ipc_check_cp_caps(cp, ipc_base);
+			if (ret)
+				return ret;
+
+			if (cp->clk_tables.num_tables > 0)
+				cpboot_ipc_write_clk_table(ipc_base,
+							   &cp->clk_tables);
+			cpboot_ipc_init_legacy(ipc_base);
+			cpboot_ipc_rmw_status(ipc_base,
+					      CPBOOT_SBI_AP_STATUS_SHIFT,
+					      CPBOOT_SBI_AP_STATUS_MASK, 1);
+			cpboot_ipc_rmw_status(ipc_base,
+					      CPBOOT_SBI_PDA_ACTIVE_SHIFT,
+					      CPBOOT_SBI_PDA_ACTIVE_MASK, 1);
+			cpboot_ipc_rmw_status(ipc_base,
+					      CPBOOT_SBI_LCD_STATUS_SHIFT,
+					      CPBOOT_SBI_LCD_STATUS_MASK, 1);
+			cpboot_ipc_send_cmd(cp, ipc_base, CPBOOT_CMD_INIT_END);
+			cpboot_mbox_ring(cp, CPBOOT_INT_AP2CP_LCD_STATUS);
+		}
+		return 0;
+	}
+
+	return 0;
+}
+
 static irqreturn_t cpboot_mbox_irq_thread(int irq, void *data)
 {
 	struct exynos_cpboot *cp = data;
@@ -1789,24 +2212,9 @@ static irqreturn_t cpboot_mbox_irq_thread(int irq, void *data)
 		if (msg & CPBOOT_MASK_CMD_VALID) {
 			u16 cmd = msg & CPBOOT_MASK_CMD_FIELD;
 
-			atomic_set(&cp->last_cp2ap_cmd, cmd);
 			dev_info(cp->dev, "CP2AP cmd=%#x (raw=%#x)\n",
 				 cmd, msg);
-
-			if (cmd == CPBOOT_CMD_INIT_START) {
-				cp->init_start_seen = true;
-				if (cp->auto_handshake &&
-				    READ_ONCE(cp->sbd.enabled)) {
-					cpboot_sbd_write_tables(&cp->sbd);
-					cpboot_ipc_send_cmd(cp, ipc_base,
-						CPBOOT_CMD_PIF_INIT_DONE);
-				}
-			} else if (cmd == CPBOOT_CMD_PHONE_START) {
-				cp->phone_start_seen = true;
-				if (cp->auto_handshake)
-					cpboot_ipc_send_cmd(cp, ipc_base,
-						CPBOOT_CMD_INIT_END);
-			}
+			cpboot_handle_cp2ap_cmd(cp, ipc_base, cmd);
 		}
 		if (READ_ONCE(cp->sbd.enabled))
 			queue_work(system_unbound_wq, &cp->sbd.rx_work);
@@ -1821,8 +2229,10 @@ static irqreturn_t cpboot_reset_req_irq(int irq, void *data)
 {
 	struct exynos_cpboot *cp = data;
 
+	if (atomic_cmpxchg(&cp->reset_req_armed, 1, 0) == 1)
+		disable_irq_nosync(irq);
 	atomic_inc(&cp->reset_req_cnt);
-	dev_warn_ratelimited(cp->dev, "CP RESET_REQ IRQ (%d)\n",
+	dev_warn_ratelimited(cp->dev, "CP RESET_REQ IRQ (%d), masked\n",
 			     atomic_read(&cp->reset_req_cnt));
 	wake_up_interruptible_all(&cp->mbox_wq);
 	return IRQ_HANDLED;
@@ -1849,7 +2259,7 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr,
 		   gpiod_get_value_cansleep(cp->tray_detect) : -1;
 
 	return sysfs_emit(buf,
-			 "power_state=%u sbd_enabled=%u auto_hs=%u init_start=%u phone_start=%u mbox_irqs=%d reset_req=%d cp_active=%d last_cmd=%#x tray_detect=%d cp_rmem=%pa:%zx cp_rmem1=%pa:%zx\n",
+			 "power_state=%u sbd_enabled=%u auto_hs=%u init_start=%u phone_start=%u mbox_irqs=%d reset_req=%d cp_active=%d last_cmd=%#x tray_detect=%d cp_rmem=%pa:%zx cp_rmem1=%pa:%zx ct_tables=%u cp_cap=%#x:%#x\n",
 			 cp->power_state,
 			 READ_ONCE(cp->sbd.enabled),
 			 cp->auto_handshake,
@@ -1863,7 +2273,9 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr,
 			 &cp->rmem[CPBOOT_RMEM_CP].res.start,
 			 (size_t)resource_size(&cp->rmem[CPBOOT_RMEM_CP].res),
 			 &cp->rmem[CPBOOT_RMEM_IPC].res.start,
-			 (size_t)resource_size(&cp->rmem[CPBOOT_RMEM_IPC].res));
+			 (size_t)resource_size(&cp->rmem[CPBOOT_RMEM_IPC].res),
+			 cp->clk_tables.num_tables,
+			 cp->cp_cap[0], cp->cp_cap[1]);
 }
 static DEVICE_ATTR_RO(status);
 
@@ -1998,6 +2410,9 @@ static ssize_t cp_power_store(struct device *dev, struct device_attribute *attr,
 		cp->power_state = 0;
 		cp->init_start_seen = false;
 		cp->phone_start_seen = false;
+		cp->cap_valid = false;
+		cp->cp_cap[0] = 0;
+		cp->cp_cap[1] = 0;
 	} else if (cmd == 1) {
 		if (!READ_ONCE(cp->sbd.enabled)) {
 			mutex_unlock(&cp->lock);
@@ -2006,10 +2421,16 @@ static ssize_t cp_power_store(struct device *dev, struct device_attribute *attr,
 				return ret;
 			mutex_lock(&cp->lock);
 		}
+		if (!cp->clk_tables.num_tables && cp->ect_res_valid)
+			cpboot_load_ect_tables(cp);
 		ipc_base = cp->sbd.base;
-		cpboot_ipc_init_cmsg(ipc_base, cp->ds_det);
+		cpboot_ipc_init_cmsg(ipc_base, cp->ds_det, &cp->clk_tables);
+		cpboot_zero_pktproc_hdr(cp);
 		cp->init_start_seen = false;
 		cp->phone_start_seen = false;
+		cp->cap_valid = false;
+		cp->cp_cap[0] = 0;
+		cp->cp_cap[1] = 0;
 		cpboot_enable_irqs(cp);
 
 		if (!cpboot_pmu_is_powered(cp)) {
@@ -2202,6 +2623,13 @@ static int cpboot_init_rmem(struct exynos_cpboot *cp)
 			return ret;
 		}
 	}
+
+	ret = of_reserved_mem_region_to_resource(cp->dev->of_node,
+						 CPBOOT_NUM_RMEM,
+						 &cp->ect_res);
+	if (!ret)
+		cp->ect_res_valid = true;
+
 	return 0;
 }
 

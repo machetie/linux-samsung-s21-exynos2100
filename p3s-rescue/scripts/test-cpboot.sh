@@ -77,12 +77,14 @@ check_repo() {
 	   grep -q '0x08 0x80000000 0xd800000' "$dts" && \
 	   grep -q 'cp_rmem1: cp_rmem1@890000000' "$dts" && \
 	   grep -q '0x08 0x90000000 0xa000000' "$dts" && \
+	   grep -q 'ect_mem: ect_binary@90000000' "$dts" && \
+	   grep -q '<&cp_rmem>, <&cp_rmem1>, <&ect_mem>' "$dts" && \
 	   grep -q 'gpa1-5' "$dts" && \
 	   grep -q '&cp_mailbox' "$dts" && \
 	   grep -q '&cpboot' "$dts"; then
-		ok "exynos2100-p3s.dts retains cp_rmem carveouts, tray_detect, and enables cpboot"
+		ok "exynos2100-p3s.dts retains cp_rmem, ect_mem, tray_detect, and enables cpboot"
 	else
-		bad "exynos2100-p3s.dts missing cp_rmem, tray_detect, or cpboot wiring"
+		bad "exynos2100-p3s.dts missing cp_rmem, ect_mem, tray_detect, or cpboot wiring"
 	fi
 
 	if grep -q '^CONFIG_EXYNOS_CPBOOT=y$' "$defcfg" && \
@@ -115,6 +117,16 @@ check_repo() {
 		bad "cpboot_run_smc_auth does not invoke cpboot_validate_smc_args before SMC"
 	else
 		ok "cpboot_run_smc_auth gates SMC execution on cpboot_validate_smc_args"
+	fi
+
+	if grep -q 'cpboot_parse_ect_dvfs' "$drv" && \
+	   grep -q 'cpboot_ipc_write_clk_table' "$drv" && \
+	   grep -q 'cpboot_ipc_check_cp_caps' "$drv" && \
+	   grep -q 'cpboot_ipc_init_legacy' "$drv" && \
+	   grep -A 10 'static irqreturn_t cpboot_reset_req_irq' "$drv" | grep -q 'disable_irq_nosync'; then
+		ok "exynos-cpboot.c implements ECT CT0, capability checks, legacy init, and RESET_REQ mask"
+	else
+		bad "exynos-cpboot.c missing ECT CT0, capability check, legacy init, or RESET_REQ mask"
 	fi
 
 	if python3 - "$drv" <<'PYEOF'; then
@@ -239,6 +251,26 @@ run_negative_controls() {
 		ok "negative control 5 rejected bypassed SMC validation"
 	fi
 
+	# Case 6: ect_mem omitted from &cpboot memory-region in DTS
+	case6="${tmp_base}/case6"
+	make_fixture_repo "$case6"
+	sed -i 's/<&cp_rmem>, <&cp_rmem1>, <&ect_mem>/<\&cp_rmem>, <\&cp_rmem1>/' "${case6}/arch/arm64/boot/dts/exynos/exynos2100-p3s.dts"
+	if "$SCRIPT_PATH" --repo "$case6" --no-self-test >/dev/null 2>&1; then
+		bad "negative control 6 failed: missing ect_mem reference was accepted"
+	else
+		ok "negative control 6 rejected missing ect_mem reference"
+	fi
+
+	# Case 7: disable_irq_nosync removed from cpboot_reset_req_irq
+	case7="${tmp_base}/case7"
+	make_fixture_repo "$case7"
+	sed -i 's/disable_irq_nosync(irq);/(void)irq;/' "${case7}/drivers/soc/samsung/exynos-cpboot.c"
+	if "$SCRIPT_PATH" --repo "$case7" --no-self-test >/dev/null 2>&1; then
+		bad "negative control 7 failed: unmasked RESET_REQ handler was accepted"
+	else
+		ok "negative control 7 rejected unmasked RESET_REQ handler"
+	fi
+
 	rm -rf -- "$tmp_base"
 	trap - EXIT
 }
@@ -356,8 +388,8 @@ struct resource { phys_addr_t start; phys_addr_t end; };
 static inline resource_size_t resource_size(const struct resource *r) { return r->end - r->start + 1; }
 struct mutex { int dummy; };
 typedef struct { int dummy; } spinlock_t;
-typedef struct { int dummy; } atomic_t;
-typedef struct { long long dummy; } atomic64_t;
+typedef struct { int counter; } atomic_t;
+typedef struct { long long counter; } atomic64_t;
 typedef struct { int dummy; } wait_queue_head_t;
 struct list_head { struct list_head *next, *prev; };
 struct work_struct { int dummy; };
@@ -428,12 +460,13 @@ struct dev_attr_wrap { struct attribute attr; };
 #define list_empty(h) 1
 #define list_first_entry(h, t, m) ((t *)NULL)
 #define list_for_each_entry_safe(p, n, h, m) for ((p) = NULL, (n) = NULL; 0; )
-#define atomic_read(a) 0
-#define atomic_set(a, v) do {} while (0)
-#define atomic_inc(a) do {} while (0)
-#define atomic64_read(a) 0LL
-#define atomic64_set(a, v) do {} while (0)
-#define atomic64_inc(a) do {} while (0)
+#define atomic_read(a) ((a)->counter)
+#define atomic_set(a, v) ((a)->counter = (v))
+#define atomic_inc(a) ((void)++((a)->counter))
+#define atomic_cmpxchg(a, old, newv) ({ int _old = (a)->counter; if (_old == (old)) (a)->counter = (newv); _old; })
+#define atomic64_read(a) ((a)->counter)
+#define atomic64_set(a, v) ((a)->counter = (v))
+#define atomic64_inc(a) ((void)++((a)->counter))
 #define wake_up_interruptible_all(w) do {} while (0)
 #define wait_event_interruptible(w, c) 0
 #define poll_wait(f, w, p) do {} while (0)
@@ -444,6 +477,7 @@ struct dev_attr_wrap { struct attribute attr; };
 #define msleep(m) do {} while (0)
 #define ktime_get_real_ts64(ts) do { (ts)->tv_sec = 0; (ts)->tv_nsec = 0; } while (0)
 #define dev_info(d, fmt, ...) ((void)(d))
+#define dev_warn(d, fmt, ...) ((void)(d))
 #define dev_err(d, fmt, ...) ((void)(d))
 #define dev_warn_ratelimited(d, fmt, ...) ((void)(d))
 #define dev_info_ratelimited(d, fmt, ...) ((void)(d))
@@ -461,8 +495,9 @@ struct dev_attr_wrap { struct attribute attr; };
 #define devm_request_threaded_irq(d, i, h, t, f, n, c) 0
 #define devm_gpiod_get_optional(d, n, f) NULL
 #define gpiod_get_value_cansleep(g) 0
-#define enable_irq(i) do {} while (0)
-#define disable_irq(i) do {} while (0)
+#define enable_irq(i) ((void)(i), mock_enable_irq_calls++)
+#define disable_irq(i) ((void)(i), mock_disable_irq_calls++)
+#define disable_irq_nosync(i) ((void)(i), mock_disable_irq_nosync_calls++)
 #define of_reserved_mem_region_to_resource(np, i, r) (-ENODEV)
 #define of_parse_phandle(np, n, i) NULL
 #define of_address_to_resource(np, i, r) (-ENODEV)
@@ -520,10 +555,17 @@ extern unsigned long mock_last_a3;
 extern int mock_continue_polls;
 extern uint8_t mock_cp_rmem0[];
 extern uint8_t mock_cp_rmem1[];
+extern uint8_t mock_ect_mem[];
+extern uint8_t mock_mbox[];
+extern int mock_enable_irq_calls;
+extern int mock_disable_irq_calls;
+extern int mock_disable_irq_nosync_calls;
 #define MOCK_CP_BASE 0x880000000ULL
 #define MOCK_CP_SIZE 0x00d800000ULL
 #define MOCK_IPC_BASE 0x890000000ULL
 #define MOCK_IPC_SIZE 0x00a000000ULL
+#define MOCK_ECT_BASE 0x90000000ULL
+#define MOCK_ECT_SIZE 0x3a000ULL
 
 static inline bool capable(int cap) { (void)cap; return mock_capable_admin; }
 static inline int regmap_read(struct regmap *r, u32 off, u32 *val)
@@ -546,6 +588,8 @@ static inline void __iomem *ioremap_wc(phys_addr_t phys, size_t sz)
 		return mock_cp_rmem0 + (phys - MOCK_CP_BASE);
 	if (phys >= MOCK_IPC_BASE && phys + sz <= MOCK_IPC_BASE + MOCK_IPC_SIZE)
 		return mock_cp_rmem1 + (phys - MOCK_IPC_BASE);
+	if (phys >= MOCK_ECT_BASE && phys + sz <= MOCK_ECT_BASE + MOCK_ECT_SIZE)
+		return mock_ect_mem + (phys - MOCK_ECT_BASE);
 	return NULL;
 }
 static inline void iounmap(void __iomem *p) { (void)p; }
@@ -617,6 +661,11 @@ unsigned long mock_last_a3 = 0;
 int mock_continue_polls = 0;
 uint8_t mock_cp_rmem0[MOCK_CP_SIZE];
 uint8_t mock_cp_rmem1[MOCK_IPC_SIZE];
+uint8_t mock_ect_mem[MOCK_ECT_SIZE];
+uint8_t mock_mbox[0x40];
+int mock_enable_irq_calls = 0;
+int mock_disable_irq_calls = 0;
+int mock_disable_irq_nosync_calls = 0;
 
 #include "${drv}"
 
@@ -657,6 +706,8 @@ static ssize_t write_pwr_attr(struct exynos_cpboot *cp, const char *cmd)
 {
 	return cp_power_store((struct device *)cp, NULL, cmd, strlen(cmd));
 }
+
+static void run_post_handshake_tests(void);
 
 int main(void)
 {
@@ -747,8 +798,211 @@ int main(void)
 	assert(write_smc_attr(&cp, "re_init") == -EINVAL);
 	assert(mock_smc_auth_calls == 0);
 
+	run_post_handshake_tests();
+
 	printf("ALL_HOST_VALIDATION_TESTS_PASSED\n");
 	return 0;
+}
+
+static void put_le32(uint8_t *p, u32 v)
+{
+	p[0] = (uint8_t)(v & 0xffU);
+	p[1] = (uint8_t)((v >> 8) & 0xffU);
+	p[2] = (uint8_t)((v >> 16) & 0xffU);
+	p[3] = (uint8_t)((v >> 24) & 0xffU);
+}
+
+static size_t append_ect_str(uint8_t *dst, const char *s, u32 val)
+{
+	size_t n = strlen(s);
+	size_t aligned = (n + 4U) & ~3U;
+
+	put_le32(dst, (u32)n);
+	memset(dst + 4U, 0, aligned);
+	memcpy(dst + 4U, s, n);
+	put_le32(dst + 4U + aligned, val);
+	return 8U + aligned;
+}
+
+static size_t build_mock_ect(uint8_t *buf, size_t max_sz)
+{
+	size_t dvfs_off = 32U;
+	size_t dom_hdr_off, body_off;
+	u32 mif_freqs[4] = { 2093000U, 1539000U, 1014000U, 421000U };
+	u32 cp_cpu_freqs[3] = { 900000U, 600000U, 300000U };
+	u32 i;
+
+	memset(buf, 0, max_sz);
+	memcpy(buf, "PARA", 4);
+	memcpy(buf + 4, "3.00", 4);
+	put_le32(buf + 12, 1U);
+	append_ect_str(buf + 16, "DVFS", (u32)dvfs_off);
+
+	/* DVFS block: parser_version=3, 3 domains */
+	put_le32(buf + dvfs_off, 3U);
+	memcpy(buf + dvfs_off + 4, "3.00", 4);
+	put_le32(buf + dvfs_off + 8, 3U);
+
+	dom_hdr_off = dvfs_off + 12U;
+	body_off = dvfs_off + 64U;
+
+	/* Domain 0: MIF (mode 1, 1 clock name, 4 descending freqs) */
+	dom_hdr_off += append_ect_str(buf + dom_hdr_off, "MIF", (u32)(body_off - dvfs_off));
+	put_le32(buf + body_off + 0, mif_freqs[0]);
+	put_le32(buf + body_off + 4, mif_freqs[3]);
+	put_le32(buf + body_off + 16, 1U); /* mode 1 */
+	put_le32(buf + body_off + 20, 1U); /* num_clk */
+	put_le32(buf + body_off + 24, 4U); /* num_lvl */
+	body_off += 28U;
+	put_le32(buf + body_off, 7U);
+	memset(buf + body_off + 4, 0, 8);
+	memcpy(buf + body_off + 4, "MIF_CLK", 7);
+	body_off += 12U;
+	for (i = 0; i < 4U; i++) {
+		put_le32(buf + body_off, mif_freqs[i]);
+		put_le32(buf + body_off + 4, 1U);
+		body_off += 8U;
+	}
+
+	/* Domain 1: CP_CPU (mode 2, 2 clock SFRs, 3 descending freqs) */
+	dom_hdr_off += append_ect_str(buf + dom_hdr_off, "CP_CPU", (u32)(body_off - dvfs_off));
+	put_le32(buf + body_off + 0, cp_cpu_freqs[0]);
+	put_le32(buf + body_off + 4, cp_cpu_freqs[2]);
+	put_le32(buf + body_off + 16, 2U); /* mode 2 */
+	put_le32(buf + body_off + 20, 2U); /* num_clk */
+	put_le32(buf + body_off + 24, 3U); /* num_lvl */
+	body_off += 28U + 8U;
+	for (i = 0; i < 3U; i++) {
+		put_le32(buf + body_off, cp_cpu_freqs[i]);
+		put_le32(buf + body_off + 4, 1U);
+		body_off += 8U;
+	}
+
+	/* Domain 2: CP -> "MDM" (20 descending freqs -> clamped/downsampled to 16) */
+	append_ect_str(buf + dom_hdr_off, "CP", (u32)(body_off - dvfs_off));
+	put_le32(buf + body_off + 0, 2000000U);
+	put_le32(buf + body_off + 4, 100000U);
+	put_le32(buf + body_off + 16, 2U); /* mode 2 */
+	put_le32(buf + body_off + 20, 0U); /* num_clk */
+	put_le32(buf + body_off + 24, 20U); /* num_lvl */
+	body_off += 28U;
+	for (i = 0; i < 20U; i++) {
+		put_le32(buf + body_off, (20U - i) * 100000U);
+		put_le32(buf + body_off + 4, 1U);
+		body_off += 8U;
+	}
+
+	put_le32(buf + 8, (u32)body_off);
+	return body_off;
+}
+
+static void run_post_handshake_tests(void)
+{
+	struct exynos_cpboot cp;
+	struct cpboot_clk_tables ct;
+	uint8_t bad_ect[64];
+	size_t ect_sz;
+	void __iomem *ipc_base = mock_cp_rmem1;
+	u32 *pktproc_hdr = (u32 *)(mock_cp_rmem1 + CPBOOT_SHMEM_PKTPROC_OFF);
+
+	memset(&cp, 0, sizeof(cp));
+	cp.dev = (struct device *)&cp;
+	cp.auto_handshake = true;
+	cp.ds_det = 1;
+	cp.mbox_base = mock_mbox;
+	cp.rmem[CPBOOT_RMEM_IPC].res.start = MOCK_IPC_BASE;
+	cp.rmem[CPBOOT_RMEM_IPC].res.end = MOCK_IPC_BASE + MOCK_IPC_SIZE - 1;
+	cp.rmem[CPBOOT_RMEM_IPC].res_valid = true;
+	cp.ect_res.start = MOCK_ECT_BASE;
+	cp.ect_res.end = MOCK_ECT_BASE + MOCK_ECT_SIZE - 1;
+	cp.ect_res_valid = true;
+	cp.sbd.cp = &cp;
+	cp.sbd.base = ipc_base;
+	cp.sbd.size = CPBOOT_SHMEM_IPC_SIZE;
+	cp.sbd.enabled = true;
+	assert(cpboot_sbd_compute_layout(&cp.sbd) == 0);
+
+	/* 7. Positive ECT parse + CT0 write + PKTPROC zero */
+	ect_sz = build_mock_ect(mock_ect_mem, sizeof(mock_ect_mem));
+	assert(cpboot_load_ect_tables(&cp) == 0);
+	assert(cp.clk_tables.num_tables == 3);
+	assert(memcmp(cp.clk_tables.tables[0].shm_name, "MIF\0", 4) == 0);
+	assert(cp.clk_tables.tables[0].count == 4);
+	assert(cp.clk_tables.tables[0].freqs_khz[0] == 421000U);
+	assert(cp.clk_tables.tables[0].freqs_khz[3] == 2093000U);
+	assert(memcmp(cp.clk_tables.tables[1].shm_name, "CP\0\0", 4) == 0);
+	assert(cp.clk_tables.tables[1].freqs_khz[0] == 300000U);
+	assert(cp.clk_tables.tables[1].freqs_khz[2] == 900000U);
+	assert(memcmp(cp.clk_tables.tables[2].shm_name, "MDM\0", 4) == 0);
+	assert(cp.clk_tables.tables[2].count == 16);
+	assert(cp.clk_tables.tables[2].freqs_khz[0] == 100000U);
+	assert(cp.clk_tables.tables[2].freqs_khz[15] == 2000000U);
+
+	*pktproc_hdr = 0xdeadbeefU;
+	cpboot_ipc_init_cmsg(ipc_base, cp.ds_det, &cp.clk_tables);
+	cpboot_zero_pktproc_hdr(&cp);
+	assert(*pktproc_hdr == 0U);
+	assert(readl(ipc_base + CPBOOT_CLK_TABLE_BASE) == CPBOOT_CLK_TABLE_MAGIC);
+	assert(readl(ipc_base + CPBOOT_CLK_TABLE_BASE + 4U) == 3U);
+	/* MIF count + ascending entries right after 3 table_info entries (+0x220) */
+	assert(readl(ipc_base + CPBOOT_CLK_TABLE_BASE + 12U) == 4U);
+	assert(readl(ipc_base + CPBOOT_CLK_TABLE_BASE + 32U) == 421000U);
+
+	/* Negative controls for ECT parser */
+	memset(&ct, 0, sizeof(ct));
+	memcpy(bad_ect, mock_ect_mem, sizeof(bad_ect));
+	bad_ect[0] = 'X';
+	assert(cpboot_parse_ect_dvfs(bad_ect, ect_sz, &ct) == -EINVAL);
+	assert(cpboot_parse_ect_dvfs(mock_ect_mem, 12U, &ct) == -EINVAL);
+	memcpy(bad_ect, mock_ect_mem, sizeof(bad_ect));
+	bad_ect[20] = 'X'; /* corrupt "DVFS" section name */
+	assert(cpboot_parse_ect_dvfs(bad_ect, sizeof(bad_ect), &ct) == -EINVAL ||
+	       cpboot_parse_ect_dvfs(bad_ect, ect_sz, &ct) == -ENOENT);
+
+	/* 8. INIT_START keeps 0x00 at BOOT_MAGIC & sets AP capabilities */
+	cp.ap_cap[0] = 0x00000001U;
+	memset(mock_mbox, 0, sizeof(mock_mbox));
+	assert(cpboot_handle_cp2ap_cmd(&cp, ipc_base, CPBOOT_CMD_INIT_START) == 0);
+	assert(cp.init_start_seen);
+	assert(readl(ipc_base + CPBOOT_CAP_AP0_OFF) == 0x00000001U);
+	assert(readl(ipc_base + CPBOOT_IPC_MAGIC_OFF) == CPBOOT_MEM_BOOT_MAGIC);
+	assert(readl(ipc_base + CPBOOT_MBOX_AP2CP_MSG) == CPBOOT_CMD2INT(CPBOOT_CMD_PIF_INIT_DONE));
+
+	/* 9. PHONE_START rejects CP capability mismatch (negative control) */
+	writel(0U, ipc_base + CPBOOT_CAP_CP0_OFF);
+	writel(0U, ipc_base + CPBOOT_MBOX_AP2CP_MSG);
+	assert(cpboot_handle_cp2ap_cmd(&cp, ipc_base, CPBOOT_CMD_PHONE_START) == -EPROTO);
+	assert(readl(ipc_base + CPBOOT_MBOX_AP2CP_MSG) == 0U);
+
+	/* 10. PHONE_START clears legacy ring, sets IPC_MAGIC + LCD_STATUS, sends INIT_END */
+	writel(0x1234U, ipc_base + CPBOOT_LEGACY_RING_OFF);
+	writel(0x5678U, ipc_base + CPBOOT_LEGACY_RING_OFF + 0x10U);
+	writel(0x00000001U, ipc_base + CPBOOT_CAP_CP0_OFF);
+	memset(mock_mbox, 0, sizeof(mock_mbox));
+	assert(cpboot_handle_cp2ap_cmd(&cp, ipc_base, CPBOOT_CMD_PHONE_START) == 0);
+	assert(cp.cap_valid);
+	assert(readl(ipc_base + CPBOOT_LEGACY_RING_OFF) == 0U);
+	assert(readl(ipc_base + CPBOOT_LEGACY_RING_OFF + 0x10U) == 0U);
+	assert(readl(ipc_base + CPBOOT_IPC_MAGIC_OFF) == CPBOOT_MEM_IPC_MAGIC);
+	assert(readl(ipc_base + CPBOOT_IPC_ACCESS_OFF) == 1U);
+	assert((readl(ipc_base + CPBOOT_MBOX_AP2CP_STATUS) >> CPBOOT_SBI_LCD_STATUS_SHIFT) & 1U);
+	assert(readl(ipc_base + CPBOOT_MBOX_AP2CP_MSG) == CPBOOT_CMD2INT(CPBOOT_CMD_INIT_END));
+	assert(readl(mock_mbox + CPBOOT_MBOX_INTGR0 + CPBOOT_MBOX_TX_OFF) ==
+	       BIT(CPBOOT_INT_AP2CP_LCD_STATUS));
+
+	/* 11. RESET_REQ masks level-triggered IRQ once and keeps enable/disable balanced */
+	cp.reset_req_irq = 476;
+	mock_enable_irq_calls = 0;
+	mock_disable_irq_calls = 0;
+	mock_disable_irq_nosync_calls = 0;
+	cpboot_enable_irqs(&cp);
+	assert(mock_enable_irq_calls == 1);
+	cpboot_reset_req_irq(476, &cp);
+	cpboot_reset_req_irq(476, &cp);
+	assert(mock_disable_irq_nosync_calls == 1);
+	assert(atomic_read(&cp.reset_req_cnt) == 2);
+	cpboot_disable_irqs(&cp);
+	assert(mock_disable_irq_calls == 0);
 }
 CEOF
 

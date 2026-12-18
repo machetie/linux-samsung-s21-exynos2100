@@ -270,7 +270,7 @@
 			no-map;
 		};
 
-		ect_binary@90000000 {
+		ect_mem: ect_binary@90000000 {
 			reg = <0x00 0x90000000 0x3a000>;
 			no-map;
 		};
@@ -891,7 +891,7 @@
 };
 
 &cpboot {
-	memory-region = <&cp_rmem>, <&cp_rmem1>;
+	memory-region = <&cp_rmem>, <&cp_rmem1>, <&ect_mem>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&tray_detect>;
 	tray-detect-gpios = <&gpa1 5 GPIO_ACTIVE_HIGH>;
