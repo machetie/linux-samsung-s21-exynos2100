@@ -142,6 +142,9 @@ struct cpboot_toc_entry {
 #define CPBOOT_CAP_CP0_OFF		(CPBOOT_CAP_BASE + 0x04U)
 #define CPBOOT_CAP_AP1_OFF		(CPBOOT_CAP_BASE + 0x08U)
 #define CPBOOT_CAP_CP1_OFF		(CPBOOT_CAP_BASE + 0x0cU)
+/* AP capability bits: vendor modem_prj.h AP_CAP_PKTPROC_UL, declared in
+ * link_device.c write_ap_capabilities() before the CP compares caps. */
+#define CPBOOT_AP_CAP_PKTPROC_UL		0x1U
 #define CPBOOT_CMSG_BASE		0x00c0U
 #define CPBOOT_CLK_TABLE_BASE		0x0200U
 #define CPBOOT_SBD_HDR_OFF		0x0800U
@@ -1195,6 +1198,11 @@ static int cpboot_ipc_check_cp_caps(struct exynos_cpboot *cp,
 	cp->cp_cap[0] = cp0;
 	cp->cp_cap[1] = cp1;
 
+	dev_info(cp->dev, "AP capabilities: [%#x, %#x]\n",
+		 cp->ap_cap[0], cp->ap_cap[1]);
+	if (!cp->ap_cap[0] && !cp->ap_cap[1])
+		dev_err(cp->dev, "AP capability words are both 0; CP handshake will stall\n");
+
 	if ((cp->ap_cap[0] & cp0) != cp->ap_cap[0] ||
 	    (cp->ap_cap[1] & cp1) != cp->ap_cap[1]) {
 		cp->cap_valid = false;
@@ -2208,6 +2216,10 @@ static int cpboot_handle_cp2ap_cmd(struct exynos_cpboot *cp,
 	if (cmd == CPBOOT_CMD_INIT_START) {
 		cp->init_start_seen = true;
 		if (cp->auto_handshake && READ_ONCE(cp->sbd.enabled)) {
+			/* The AP must declare UL capability before the CP
+			 * compares the words; an all-zero AP word passes
+			 * the check silently and stalls the CP. */
+			cp->ap_cap[0] |= CPBOOT_AP_CAP_PKTPROC_UL;
 			cpboot_ipc_write_ap_caps(ipc_base, cp->ap_cap[0],
 						 cp->ap_cap[1]);
 			cpboot_sbd_write_tables(&cp->sbd);
@@ -2732,6 +2744,9 @@ static int exynos_cpboot_probe(struct platform_device *pdev)
 	cp->dev = dev;
 	cp->ds_det = 1; /* Dual SIM mode by default (matches stock s5123ap) */
 	cp->auto_handshake = true;
+	/* AP must declare its capabilities; 0 would pass the CP check
+	 * silently while the CP stalls waiting for the UL capability. */
+	cp->ap_cap[0] = CPBOOT_AP_CAP_PKTPROC_UL;
 	mutex_init(&cp->lock);
 	init_waitqueue_head(&cp->mbox_wq);
 

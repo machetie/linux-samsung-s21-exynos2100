@@ -1095,6 +1095,20 @@ static void run_post_handshake_tests(void)
 		       BIT(CPBOOT_INT_AP2CP_WAKEUP));
 		assert(!(mock_cp_status & BIT(0)));
 	}
+
+	/* 16. INIT_START declares AP_CAP_PKTPROC_UL even when ap_cap is 0 */
+	{
+		cp.ap_cap[0] = 0U;
+		cp.ap_cap[1] = 0U;
+		cp.sbd.enabled = true;
+		assert(cpboot_handle_cp2ap_cmd(&cp, ipc_base, CPBOOT_CMD_INIT_START) == 0);
+		assert(readl(ipc_base + CPBOOT_CAP_AP0_OFF) == 0x00000001U);
+		assert(readl(ipc_base + CPBOOT_CAP_AP1_OFF) == 0U);
+		assert(cp.ap_cap[0] == 0x00000001U);
+		assert(cp.ap_cap[1] == 0U);
+		assert(cpboot_ipc_check_cp_caps(&cp, ipc_base) == 0);
+		assert(cp.cap_valid);
+	}
 }
 CEOF
 
