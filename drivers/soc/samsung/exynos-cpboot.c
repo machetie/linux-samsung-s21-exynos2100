@@ -29,6 +29,7 @@
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/overflow.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/poll.h>
@@ -55,11 +56,31 @@
 #define CPBOOT_SEC_MODE_NORMAL		0UL
 #define CPBOOT_SEC_MODE_DUMP		1UL
 #define CPBOOT_SEC_MODE_RE_INIT		2UL
+#define CPBOOT_SEC_MODE_MANUAL		7UL
 #define CPBOOT_SEC_MODE_CONTINUE	8UL
 #define CPBOOT_SEC_MODE_EXT_BAAW	11UL
 #define CPBOOT_SEC_MODE_VSS		12UL
 #define CPBOOT_SEC_NOT_FINISH		0x100
 #define CPBOOT_SEC_MAX_POLL		4096
+
+/* Firmware TOC & MEM map geometry in cp_rmem0 / cp_rmem1. */
+#define CPBOOT_TOC_OFF			0x8000U
+#define CPBOOT_TOC_SIZE			512U
+#define CPBOOT_TOC_MAX_ENTRIES		16U
+#define CPBOOT_TOC_MEM_OFF_MASK		0x3fffffffU
+#define CPBOOT_MEM_MAP_OFF		0x00a0U
+#define CPBOOT_MEM_MAP_MAGIC		0x4d454d00U
+#define CPBOOT_SHMEM_PKTPROC_OFF	0x00800000U
+#define CPBOOT_SHMEM_PKTPROC_SIZE	0x01000000U
+
+struct cpboot_toc_entry {
+	char name[12];
+	__le32 img_offset;
+	__le32 mem_offset;
+	__le32 size;
+	__le32 crc;
+	__le32 reserved;
+} __packed;
 
 /* Exynos 2100 PMU offsets (pmu_system_controller @0x15860000). */
 #define CPBOOT_PMU_VGPIO_TX_MON		0x0a10U
@@ -448,12 +469,272 @@ static int cpboot_pmu_cp_reset_release(struct exynos_cpboot *cp)
 	return regmap_update_bits(cp->pmu, CPBOOT_PMU_CP_INT_EN, BIT(3), BIT(3));
 }
 
+static bool cpboot_pmu_is_powered(struct exynos_cpboot *cp)
+{
+	u32 val = 0;
+
+	if (!cp->pmu)
+		return false;
+	if (regmap_read(cp->pmu, CPBOOT_PMU_CP_STATUS, &val))
+		return false;
+	return !!(val & BIT(0));
+}
+
+static bool cpboot_range_in_rmem(const struct cpboot_rmem_dev *rdev,
+				 u64 addr, u64 size)
+{
+	u64 base, rmem_size, off;
+
+	if (!rdev->res_valid || size == 0)
+		return false;
+
+	base = (u64)rdev->res.start;
+	rmem_size = (u64)resource_size(&rdev->res);
+	if (addr < base)
+		return false;
+
+	off = addr - base;
+	if (off > rmem_size)
+		return false;
+
+	return size <= rmem_size - off;
+}
+
+static int cpboot_read_toc_entry(struct exynos_cpboot *cp, const char *name,
+				 u32 *off_out, u32 *size_out)
+{
+	struct cpboot_toc_entry toc[CPBOOT_TOC_MAX_ENTRIES];
+	void __iomem *io;
+	u64 cp_base, entry_addr;
+	u32 count, i;
+	size_t name_len = strlen(name);
+
+	if (!cp->rmem[CPBOOT_RMEM_CP].res_valid)
+		return -ENODEV;
+
+	cp_base = (u64)cp->rmem[CPBOOT_RMEM_CP].res.start;
+	if (!cpboot_range_in_rmem(&cp->rmem[CPBOOT_RMEM_CP],
+				  cp_base + CPBOOT_TOC_OFF, CPBOOT_TOC_SIZE))
+		return -EINVAL;
+
+	io = ioremap_wc(cp->rmem[CPBOOT_RMEM_CP].res.start + CPBOOT_TOC_OFF,
+			CPBOOT_TOC_SIZE);
+	if (!io)
+		return -ENOMEM;
+
+	rmb();
+	memcpy_fromio(toc, io, sizeof(toc));
+	iounmap(io);
+
+	if (strncmp(toc[0].name, "TOC", 4) != 0) {
+		dev_err(cp->dev,
+			"SMC auth rejected: missing TOC magic at cp_rmem0+%#x\n",
+			CPBOOT_TOC_OFF);
+		return -EINVAL;
+	}
+
+	count = le32_to_cpu(toc[0].reserved);
+	if (count == 0 || count > CPBOOT_TOC_MAX_ENTRIES) {
+		dev_err(cp->dev,
+			"SMC auth rejected: invalid TOC entry count %u\n",
+			count);
+		return -EINVAL;
+	}
+
+	for (i = 0; i < count; i++) {
+		u32 off, sz;
+
+		if (strnlen(toc[i].name, sizeof(toc[i].name)) != name_len)
+			continue;
+		if (strncmp(toc[i].name, name, sizeof(toc[i].name)) != 0)
+			continue;
+
+		off = le32_to_cpu(toc[i].mem_offset) & CPBOOT_TOC_MEM_OFF_MASK;
+		sz = le32_to_cpu(toc[i].size);
+		if (check_add_overflow(cp_base, (u64)off, &entry_addr) ||
+		    !cpboot_range_in_rmem(&cp->rmem[CPBOOT_RMEM_CP],
+					  entry_addr, sz)) {
+			dev_err(cp->dev,
+				"SMC auth rejected: TOC[%s] off=%#x size=%#x outside cp_rmem0\n",
+				name, off, sz);
+			return -EINVAL;
+		}
+		*off_out = off;
+		*size_out = sz;
+		return 0;
+	}
+
+	dev_err(cp->dev, "SMC auth rejected: TOC missing %s entry\n", name);
+	return -ENOENT;
+}
+
+static int cpboot_check_boot_mem_map(struct exynos_cpboot *cp, u32 boot_off)
+{
+	void __iomem *io;
+	__le32 raw_magic;
+	u32 magic;
+	u64 addr;
+
+	if (check_add_overflow((u64)cp->rmem[CPBOOT_RMEM_CP].res.start,
+			       (u64)boot_off + CPBOOT_MEM_MAP_OFF, &addr) ||
+	    !cpboot_range_in_rmem(&cp->rmem[CPBOOT_RMEM_CP], addr, sizeof(u32)))
+		return -EINVAL;
+
+	io = ioremap_wc((phys_addr_t)addr, sizeof(u32));
+	if (!io)
+		return -ENOMEM;
+
+	rmb();
+	memcpy_fromio(&raw_magic, io, sizeof(raw_magic));
+	iounmap(io);
+
+	magic = le32_to_cpu(raw_magic);
+	if (magic != CPBOOT_MEM_MAP_MAGIC) {
+		dev_err(cp->dev,
+			"SMC auth rejected: invalid BOOT MEM magic %#010x at %#llx\n",
+			magic, addr);
+		return -EINVAL;
+	}
+	return 0;
+}
+
+static int cpboot_validate_smc_args(struct exynos_cpboot *cp, unsigned long mode,
+				    unsigned long p2, unsigned long p3)
+{
+	const struct cpboot_rmem_dev *cp_rdev = &cp->rmem[CPBOOT_RMEM_CP];
+	const struct cpboot_rmem_dev *ipc_rdev = &cp->rmem[CPBOOT_RMEM_IPC];
+	u64 cp_base;
+	u32 toc_off = 0, toc_sz = 0;
+	u32 boot_off = 0, boot_sz = 0;
+	u32 main_off = 0, main_sz = 0;
+	u32 vss_off = 0, vss_sz = 0;
+	int ret;
+
+	if (!cp_rdev->res_valid)
+		return -ENODEV;
+
+	cp_base = (u64)cp_rdev->res.start;
+	if (!cp_base || !IS_ALIGNED(cp_base, SZ_64K)) {
+		dev_err(cp->dev,
+			"SMC auth rejected: unaligned cp_rmem base %#llx\n",
+			cp_base);
+		return -EINVAL;
+	}
+
+	if (!cpboot_pmu_is_powered(cp)) {
+		dev_err(cp->dev,
+			"SMC auth rejected: CP power domain off (run cp_power=3 first)\n");
+		return -ENODEV;
+	}
+
+	switch (mode) {
+	case CPBOOT_SEC_MODE_RE_INIT:
+		if (p2 != 0 || p3 != 0)
+			return -EINVAL;
+		return 0;
+
+	case CPBOOT_SEC_MODE_MANUAL:
+		if (!p3 || p3 > U32_MAX ||
+		    !cpboot_range_in_rmem(cp_rdev, p2, p3)) {
+			dev_err(cp->dev,
+				"SMC auth manual rejected: addr=%#lx size=%#lx outside cp_rmem0\n",
+				p2, p3);
+			return -EINVAL;
+		}
+		ret = cpboot_read_toc_entry(cp, "TOC", &toc_off, &toc_sz);
+		if (ret)
+			return ret;
+		if (p2 != cp_base + toc_off || p3 != toc_sz) {
+			dev_err(cp->dev,
+				"SMC auth manual rejected: addr=%#lx size=%#lx != TOC(%#llx, %#x)\n",
+				p2, p3, cp_base + toc_off, toc_sz);
+			return -EINVAL;
+		}
+		return 0;
+
+	case CPBOOT_SEC_MODE_VSS: {
+		u32 img_sz = lower_32_bits((u64)p3);
+		u32 rgn_sz = upper_32_bits((u64)p3);
+
+		if (!img_sz || rgn_sz < img_sz ||
+		    rgn_sz > CPBOOT_SHMEM_VSS_SIZE ||
+		    !cpboot_range_in_rmem(cp_rdev, p2, rgn_sz)) {
+			dev_err(cp->dev,
+				"SMC auth vss rejected: addr=%#lx img=%#x rgn=%#x outside cp_rmem0 VSS\n",
+				p2, img_sz, rgn_sz);
+			return -EINVAL;
+		}
+		ret = cpboot_read_toc_entry(cp, "VSS", &vss_off, &vss_sz);
+		if (ret)
+			return ret;
+		if (p2 != cp_base + vss_off || img_sz != vss_sz) {
+			dev_err(cp->dev,
+				"SMC auth vss rejected: addr=%#lx img=%#x != TOC[VSS](%#llx, %#x)\n",
+				p2, img_sz, cp_base + vss_off, vss_sz);
+			return -EINVAL;
+		}
+		return 0;
+	}
+
+	case CPBOOT_SEC_MODE_NORMAL:
+		if (!p2 || p2 > U32_MAX || !p3 || p3 > U32_MAX) {
+			dev_err(cp->dev,
+				"SMC auth normal rejected: invalid sizes bl=%#lx main=%#lx\n",
+				p2, p3);
+			return -EINVAL;
+		}
+		ret = cpboot_read_toc_entry(cp, "TOC", &toc_off, &toc_sz);
+		if (ret)
+			return ret;
+		ret = cpboot_read_toc_entry(cp, "BOOT", &boot_off, &boot_sz);
+		if (ret)
+			return ret;
+		ret = cpboot_read_toc_entry(cp, "MAIN", &main_off, &main_sz);
+		if (ret)
+			return ret;
+
+		if (p2 != boot_sz || p3 != main_sz) {
+			dev_err(cp->dev,
+				"SMC auth normal rejected: sizes (%#lx, %#lx) != TOC (%#x, %#x)\n",
+				p2, p3, boot_sz, main_sz);
+			return -EINVAL;
+		}
+		if ((u64)boot_off + boot_sz > CPBOOT_SHMEM_CP_SIZE ||
+		    (u64)main_off + main_sz > CPBOOT_SHMEM_CP_SIZE) {
+			dev_err(cp->dev,
+				"SMC auth normal rejected: BOOT/MAIN exceed SHMEM_CP (%#x)\n",
+				CPBOOT_SHMEM_CP_SIZE);
+			return -EINVAL;
+		}
+		return cpboot_check_boot_mem_map(cp, boot_off);
+
+	case CPBOOT_SEC_MODE_EXT_BAAW:
+		if (!ipc_rdev->res_valid)
+			return -ENODEV;
+		if (!p3 || p3 > U32_MAX || !IS_ALIGNED(p2, SZ_64K) ||
+		    !cpboot_range_in_rmem(ipc_rdev, p2, p3)) {
+			dev_err(cp->dev,
+				"SMC auth ext_baaw rejected: addr=%#lx size=%#lx outside cp_rmem1\n",
+				p2, p3);
+			return -EINVAL;
+		}
+		return 0;
+
+	default:
+		return -EINVAL;
+	}
+}
+
 static int cpboot_run_smc_auth(struct exynos_cpboot *cp, unsigned long mode,
 			       unsigned long p2, unsigned long p3)
 {
 	struct arm_smccc_res res;
 	unsigned long call_mode = mode;
 	int err, tries = 0;
+
+	err = cpboot_validate_smc_args(cp, mode, p2, p3);
+	if (err)
+		return err;
 
 	if (mode == CPBOOT_SEC_MODE_NORMAL)
 		call_mode |= (unsigned long)cp->rmem[CPBOOT_RMEM_CP].res.start;
@@ -1623,25 +1904,57 @@ static ssize_t cp_smc_auth_store(struct device *dev,
 {
 	struct exynos_cpboot *cp = dev_get_drvdata(dev);
 	char mode_str[16];
+	char trailing;
 	unsigned long p2 = 0, p3 = 0, p4 = 0;
+	u64 addr = 0;
 	int n, ret;
 
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
 
-	n = sscanf(buf, "%15s %lx %lx %lx", mode_str, &p2, &p3, &p4);
-	if (n < 3)
+	n = sscanf(buf, "%15s %lx %lx %lx %c", mode_str, &p2, &p3, &p4, &trailing);
+	if (n < 1 || n > 4)
 		return -EINVAL;
 
 	mutex_lock(&cp->lock);
-	if (!strcmp(mode_str, "normal")) {
+	if (!strcmp(mode_str, "re_init") && n == 1) {
+		ret = cpboot_run_smc_auth(cp, CPBOOT_SEC_MODE_RE_INIT, 0, 0);
+	} else if (!strcmp(mode_str, "normal") && n == 3) {
 		ret = cpboot_run_smc_auth(cp, CPBOOT_SEC_MODE_NORMAL, p2, p3);
+	} else if ((!strcmp(mode_str, "manual") || !strcmp(mode_str, "toc")) &&
+		   n == 3) {
+		if (!cp->rmem[CPBOOT_RMEM_CP].res_valid) {
+			ret = -ENODEV;
+		} else if (check_add_overflow((u64)cp->rmem[CPBOOT_RMEM_CP].res.start,
+					      (u64)p2, &addr)) {
+			ret = -EINVAL;
+		} else {
+			ret = cpboot_run_smc_auth(cp, CPBOOT_SEC_MODE_MANUAL,
+						  (unsigned long)addr, p3);
+		}
 	} else if (!strcmp(mode_str, "vss") && n == 4) {
-		unsigned long addr =
-			(unsigned long)cp->rmem[CPBOOT_RMEM_CP].res.start + p2;
-		unsigned long sz = ((unsigned long)p4 << 32) | p3;
+		if (!cp->rmem[CPBOOT_RMEM_CP].res_valid) {
+			ret = -ENODEV;
+		} else if (check_add_overflow((u64)cp->rmem[CPBOOT_RMEM_CP].res.start,
+					      (u64)p2, &addr) ||
+			   p3 > U32_MAX || p4 > U32_MAX) {
+			ret = -EINVAL;
+		} else {
+			unsigned long sz = ((unsigned long)p4 << 32) | p3;
 
-		ret = cpboot_run_smc_auth(cp, CPBOOT_SEC_MODE_VSS, addr, sz);
+			ret = cpboot_run_smc_auth(cp, CPBOOT_SEC_MODE_VSS,
+						  (unsigned long)addr, sz);
+		}
+	} else if (!strcmp(mode_str, "ext_baaw") && n == 3) {
+		if (!cp->rmem[CPBOOT_RMEM_IPC].res_valid) {
+			ret = -ENODEV;
+		} else if (check_add_overflow((u64)cp->rmem[CPBOOT_RMEM_IPC].res.start,
+					      (u64)p2, &addr)) {
+			ret = -EINVAL;
+		} else {
+			ret = cpboot_run_smc_auth(cp, CPBOOT_SEC_MODE_EXT_BAAW,
+						  (unsigned long)addr, p3);
+		}
 	} else {
 		ret = -EINVAL;
 	}
@@ -1699,10 +2012,12 @@ static ssize_t cp_power_store(struct device *dev, struct device_attribute *attr,
 		cp->phone_start_seen = false;
 		cpboot_enable_irqs(cp);
 
-		ret = cpboot_pmu_cp_init(cp);
-		if (ret) {
-			cpboot_disable_irqs(cp);
-			goto out_unlock;
+		if (!cpboot_pmu_is_powered(cp)) {
+			ret = cpboot_pmu_cp_init(cp);
+			if (ret) {
+				cpboot_disable_irqs(cp);
+				goto out_unlock;
+			}
 		}
 
 		writel(1, cp->ap2cp_cfg);
@@ -1738,6 +2053,8 @@ static ssize_t cp_power_store(struct device *dev, struct device_attribute *attr,
 		cp->power_state = 1;
 	} else if (cmd == 2) {
 		ret = cpboot_pmu_cp_reset_release(cp);
+	} else if (cmd == 3) {
+		ret = cpboot_pmu_is_powered(cp) ? 0 : cpboot_pmu_cp_init(cp);
 	} else {
 		ret = -EINVAL;
 	}
