@@ -247,6 +247,29 @@
 			#mbox-cells = <0>;
 		};
 
+		cp_mailbox: mailbox@15940000 {
+			compatible = "samsung,exynos2100-cp-mailbox";
+			reg = <0x15940000 0x200>;
+			interrupts = <GIC_SPI 11 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 12 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 13 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 14 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 15 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
+		};
+
+		cpboot: modem@14020000 {
+			compatible = "samsung,exynos2100-cpboot";
+			reg = <0x14020000 0x40>;
+			reg-names = "ap2cp-cfg";
+			interrupts = <GIC_SPI 476 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 477 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "reset-req", "cp-active";
+			samsung,pmu-syscon = <&pmu_system_controller>;
+			samsung,cp-mailbox = <&cp_mailbox>;
+			status = "disabled";
+		};
+
 		vgpio_i3c: syscon@15960000 {
 			compatible = "samsung,exynos2100-vgpio-i3c", "syscon";
 			reg = <0x15960000 0x2000>;

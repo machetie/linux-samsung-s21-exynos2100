@@ -332,7 +332,7 @@
 		};
 
 		/* High-DRAM static firmware / modem / audio / EL2 carveouts */
-		cp_rmem@880000000 {
+		cp_rmem: cp_rmem@880000000 {
 			reg = <0x08 0x80000000 0xd800000>;
 			no-map;
 		};
@@ -342,7 +342,7 @@
 			no-map;
 		};
 
-		cp_rmem1@890000000 {
+		cp_rmem1: cp_rmem1@890000000 {
 			reg = <0x08 0x90000000 0xa000000>;
 			no-map;
 		};
@@ -396,6 +396,12 @@
 		samsung,pin-function = <0xf>;
 		samsung,pin-pud = <0>;
 		samsung,pin-drv = <0>;
+	};
+
+	tray_detect: tray-detect-pins {
+		samsung,pins = "gpa1-5";
+		samsung,pin-function = <0xf>;
+		samsung,pin-pud = <0>;
 	};
 };
 
@@ -878,4 +884,16 @@
 			};
 		};
 	};
+};
+
+&cp_mailbox {
+	status = "okay";
+};
+
+&cpboot {
+	memory-region = <&cp_rmem>, <&cp_rmem1>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&tray_detect>;
+	tray-detect-gpios = <&gpa1 5 GPIO_ACTIVE_HIGH>;
+	status = "okay";
 };
