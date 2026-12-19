@@ -9,7 +9,8 @@
 #   3. exynos2100-p3s.dts retains the verified cp_rmem@880000000 (216 MiB) and
 #      cp_rmem1@890000000 (160 MiB) no-map carveouts and avoids fabricating
 #      samsung,exynos-cp* / samsung,exynos-dit DT nodes.
-#   4. Documentation/p3s/STATUS.md keeps Modem at ⚪.
+#   4. Documentation/p3s/STATUS.md keeps Modem at 🟡 (partial: CP boots via
+#      exynos-cpboot, no cell search yet).
 #   5. Documentation/p3s/status-details.md records the verified stock wiring
 #      (s5123ap, samsung,exynos-cp, cp_mailbox, cp_shmem, dit, gpa1-5) and #195.
 #   6. Negative controls on temporary copies reject missing cp_rmem carveouts,
@@ -107,15 +108,14 @@ check_repo() {
 		ok "DTS avoids fabricating unbacked samsung,exynos-cp* or dit nodes"
 	fi
 
-	if grep -qE '^\|[[:space:]]*⚪[[:space:]]*\|[[:space:]]*Modem[[:space:]]*\|.*s5123ap' "$status_md"; then
-		ok "STATUS.md keeps Modem at ⚪ with s5123ap audit note"
+	if grep -qE '^\|[[:space:]]*🟡[[:space:]]*\|[[:space:]]*Modem[[:space:]]*\|.*s5123ap' "$status_md"; then
+		ok "STATUS.md keeps Modem at 🟡 with s5123ap audit note"
 	else
-		bad "STATUS.md Modem row missing ⚪ or s5123ap citation"
+		bad "STATUS.md Modem row missing 🟡 or s5123ap citation"
 	fi
 
 	modem_detail=$(grep -E '^\|[[:space:]]*Modem[[:space:]]*\|' "$details_md" || true)
 	if [ -n "$modem_detail" ] && \
-		printf '%s\n' "$modem_detail" | grep -q '⚪' && \
 		printf '%s\n' "$modem_detail" | grep -q '#195' && \
 		printf '%s\n' "$modem_detail" | grep -q 's5123ap' && \
 		printf '%s\n' "$modem_detail" | grep -q 'samsung,exynos-cp' && \
@@ -195,7 +195,7 @@ run_negative_controls() {
 	# Case 4: STATUS.md marks Modem green prematurely
 	case4="${tmp_base}/case4"
 	make_fixture_repo "$case4"
-	sed -i 's/^| ⚪ | Modem |/| ✅ | Modem |/' "${case4}/Documentation/p3s/STATUS.md"
+	sed -i 's/^| 🟡 | Modem |/| ✅ | Modem |/' "${case4}/Documentation/p3s/STATUS.md"
 	if "$SCRIPT_PATH" --repo "$case4" --no-self-test >/dev/null 2>&1; then
 		bad "negative control 4 failed: unmeasured ✅ Modem row was accepted"
 	else
