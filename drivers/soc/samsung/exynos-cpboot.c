@@ -10,6 +10,7 @@
 #include <linux/arm-smccc.h>
 #include <linux/atomic.h>
 #include <linux/capability.h>
+#include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/fs.h>
@@ -205,7 +206,23 @@ struct cpboot_toc_entry {
 #define CPBOOT_CMD_REQ_ACTIVE		0x03U
 #define CPBOOT_CMD_RES_ACTIVE		0x04U
 #define CPBOOT_CMD_PHONE_START		0x08U
+#define CPBOOT_CMD_CRASH_EXIT		0x09U
 #define CPBOOT_CMD_PIF_INIT_DONE	0x0dU
+
+/*
+ * CP MAINLOG ring at the top of cp_rmem1.  The CP writes the boot banner
+ * at MAINLOG+0x000004 and the main log at MAINLOG+0x000400; both are
+ * NUL-terminated strings that the CP truncates on its next boot.  After
+ * a CP crash (CP2AP cmd 0x09) the tail of the main log holds the
+ * firmware exception text ("szError : DATA ABORT(...)") but it is gone
+ * within seconds once the CP reboots, so snapshot it into the kernel
+ * log when the crash is announced.
+ */
+#define CPBOOT_CP_MAINLOG_OFF		0x07ff000U
+#define CPBOOT_CP_BOOTLOG_OFF		(CPBOOT_CP_MAINLOG_OFF + 0x000004U)
+#define CPBOOT_CP_BOOTLOG_SIZE		0x000400U
+#define CPBOOT_CP_MAINLOG_TEXT_OFF	(CPBOOT_CP_MAINLOG_OFF + 0x000400U)
+#define CPBOOT_CP_MAINLOG_SIZE		0x000c00U
 
 /* Exynos 2100 SBD descriptor geometry (MAX_SBD_LINK_IDS = 32). */
 #define CPBOOT_SBD_MAX_LINK_IDS		32U
@@ -411,6 +428,8 @@ static int cpboot_smc_rmw_ctrl(unsigned long reg, u32 mask, u32 val)
 
 static void cpboot_mbox_ring(struct exynos_cpboot *cp, u32 int_num);
 static bool cpboot_pmu_is_powered(struct exynos_cpboot *cp);
+static void cpboot_crash_snapshot(struct exynos_cpboot *cp,
+				  void __iomem *ipc_base);
 
 static int cpboot_pmu_wait_bits(struct regmap *pmu, u32 off, u32 mask, u32 want)
 {
@@ -2261,7 +2280,60 @@ static int cpboot_handle_cp2ap_cmd(struct exynos_cpboot *cp,
 		return 0;
 	}
 
+	if (cmd == CPBOOT_CMD_CRASH_EXIT) {
+		cpboot_crash_snapshot(cp, ipc_base);
+		return 0;
+	}
+
 	return 0;
+}
+
+/*
+ * Log a NUL-terminated ASCII string from cp_rmem1 into the kernel log.
+ * Used to preserve CP firmware exception output that the CP overwrites
+ * on its next boot (issue #252).
+ */
+static void cpboot_cp_log_dump(struct exynos_cpboot *cp, const char *label,
+			       void __iomem *ipc_base, u32 off, u32 len)
+{
+	char buf[129];
+	u32 i, j, start;
+
+	if (!ipc_base || !READ_ONCE(cp->sbd.enabled) ||
+	    (u64)off + len > READ_ONCE(cp->sbd.size))
+		return;
+
+	/* Skip leading NULs so an empty ring prints nothing. */
+	start = off;
+	for (i = 0; i < len; i++) {
+		if (readb(ipc_base + off + i) != '\0')
+			break;
+		start = off + i + 1;
+	}
+	if (i == len)
+		return;
+
+	while (start < off + len) {
+		for (j = 0; j < sizeof(buf) - 1 && start < off + len; j++, start++) {
+			char c = readb(ipc_base + start);
+
+			buf[j] = isprint(c) ? c : (c == '\n' || c == '\r' ||
+						   c == '\t') ? c : '.';
+		}
+		buf[j] = '\0';
+		dev_info(cp->dev, "CP %s: %s\n", label, buf);
+	}
+}
+
+/* Called from the mailbox thread when the CP announces CRASH_EXIT (0x09). */
+static void cpboot_crash_snapshot(struct exynos_cpboot *cp,
+				  void __iomem *ipc_base)
+{
+	dev_warn(cp->dev, "CP CRASH_EXIT: snapshotting CP logs\n");
+	cpboot_cp_log_dump(cp, "bootlog", ipc_base, CPBOOT_CP_BOOTLOG_OFF,
+			   CPBOOT_CP_BOOTLOG_SIZE);
+	cpboot_cp_log_dump(cp, "mainlog", ipc_base,
+			   CPBOOT_CP_MAINLOG_TEXT_OFF, CPBOOT_CP_MAINLOG_SIZE);
 }
 
 static irqreturn_t cpboot_mbox_irq_thread(int irq, void *data)

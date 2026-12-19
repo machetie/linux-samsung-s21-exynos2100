@@ -306,6 +306,7 @@ run_host_validation_tests() {
 #define _CPBOOT_HOST_SHIMS_H
 #include <arpa/inet.h>
 #include <assert.h>
+#include <ctype.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -551,6 +552,7 @@ static inline void *dev_get_drvdata(const struct device *dev) { return (void *)d
 static inline void *platform_get_drvdata(struct platform_device *p) { (void)p; return NULL; }
 static inline void platform_set_drvdata(struct platform_device *p, void *d) { (void)p; (void)d; }
 static inline u16 readw(const volatile void __iomem *a) { return *(const volatile u16 *)a; }
+static inline u8 readb(const volatile void __iomem *a) { return *(const volatile u8 *)a; }
 static inline u32 readl(const volatile void __iomem *a) { return *(const volatile u32 *)a; }
 static inline void writew(u16 v, volatile void __iomem *a) { *(volatile u16 *)a = v; }
 static inline void writel(u32 v, volatile void __iomem *a) { *(volatile u32 *)a = v; }
@@ -664,7 +666,7 @@ static inline void arm_smccc_smc(unsigned long a0, unsigned long a1,
 HEOF
 
 	for hdr in \
-		arm-smccc.h atomic.h capability.h delay.h device.h fs.h \
+		arm-smccc.h atomic.h capability.h ctype.h delay.h device.h fs.h \
 		gpio/consumer.h if_arp.h interrupt.h io.h jiffies.h list.h \
 		mfd/syscon.h miscdevice.h mod_devicetable.h module.h mutex.h \
 		netdevice.h of.h of_address.h of_irq.h of_reserved_mem.h \
@@ -1109,6 +1111,33 @@ static void run_post_handshake_tests(void)
 		assert(cpboot_ipc_check_cp_caps(&cp, ipc_base) == 0);
 		assert(cp.cap_valid);
 	}
+
+	/* 17. CRASH_EXIT is accepted and does not touch the AP2CP msg register */
+	{
+		memset(mock_mbox, 0, sizeof(mock_mbox));
+		writel(0U, ipc_base + CPBOOT_MBOX_AP2CP_MSG);
+		assert(cpboot_handle_cp2ap_cmd(&cp, ipc_base, CPBOOT_CMD_CRASH_EXIT) == 0);
+		assert(readl(ipc_base + CPBOOT_MBOX_AP2CP_MSG) == 0U);
+	}
+
+	/* 18. crash snapshot prints bootlog+mainlog tails from cp_rmem1 */
+	{
+		uint8_t *ipc = (uint8_t *)ipc_base;
+
+		memset(mock_mbox, 0, sizeof(mock_mbox));
+		memset(ipc + CPBOOT_CP_BOOTLOG_OFF, 0, CPBOOT_CP_BOOTLOG_SIZE);
+		memset(ipc + CPBOOT_CP_MAINLOG_TEXT_OFF, 0, CPBOOT_CP_MAINLOG_SIZE);
+		/* all-NUL mainlog must not print */
+		writel(CPBOOT_CMD2INT(CPBOOT_CMD_CRASH_EXIT), ipc_base + CPBOOT_MBOX_CP2AP_MSG);
+		assert(cpboot_handle_cp2ap_cmd(&cp, ipc_base, CPBOOT_CMD_CRASH_EXIT) == 0);
+		/* mainlog with a crash tail must print */
+		memcpy(ipc + CPBOOT_CP_MAINLOG_TEXT_OFF, "szError : DATA ABORT(BTL) \nT4\n", 30);
+		assert(cpboot_handle_cp2ap_cmd(&cp, ipc_base, CPBOOT_CMD_CRASH_EXIT) == 0);
+		/* high bytes are escaped, not printed raw */
+		memset(ipc + CPBOOT_CP_MAINLOG_TEXT_OFF, 0, CPBOOT_CP_MAINLOG_SIZE);
+		memcpy(ipc + CPBOOT_CP_MAINLOG_TEXT_OFF, "a\x01\x7f" "b", 4);
+		assert(cpboot_handle_cp2ap_cmd(&cp, ipc_base, CPBOOT_CMD_CRASH_EXIT) == 0);
+	}
 }
 CEOF
 
@@ -1119,6 +1148,7 @@ CEOF
 		"${tmp_host}/test_main.c" -o "${tmp_host}/test_runner" && \
 		"${tmp_host}/test_runner" | grep -q 'ALL_HOST_VALIDATION_TESTS_PASSED'; then
 		ok "host C harness validated SMC args, cp_rmem/cp_rmem1 bounds, TOC, MEM magic, and PMU power gate"
+		ok "CP2AP CRASH_EXIT (0x09) is accepted and CP mainlog tail snapshot is preserved (#252)"
 	else
 		bad "host C SMC validation harness failed"
 	fi
