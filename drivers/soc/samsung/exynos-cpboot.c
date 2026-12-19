@@ -362,6 +362,7 @@ struct exynos_cpboot {
 	struct mutex lock;
 	unsigned int power_state;
 	unsigned int ds_det;
+	unsigned int sys_rev;
 	bool auto_handshake;
 	bool init_start_seen;
 	bool phone_start_seen;
@@ -1276,6 +1277,7 @@ static void cpboot_ipc_set_kerneltime(void __iomem *base)
 }
 
 static void cpboot_ipc_init_cmsg(void __iomem *base, unsigned int ds_det,
+				 unsigned int sys_rev,
 				 const struct cpboot_clk_tables *ct)
 {
 	u32 ap_status = 0;
@@ -1295,7 +1297,9 @@ static void cpboot_ipc_init_cmsg(void __iomem *base, unsigned int ds_det,
 	cpboot_ipc_set_kerneltime(base);
 
 	ap_status = ((ds_det & CPBOOT_SBI_DS_DET_MASK) <<
-		     CPBOOT_SBI_DS_DET_SHIFT);
+		     CPBOOT_SBI_DS_DET_SHIFT) |
+		    ((sys_rev & CPBOOT_SBI_SYS_REV_MASK) <<
+		     CPBOOT_SBI_SYS_REV_SHIFT);
 	writel(ap_status, base + CPBOOT_MBOX_AP2CP_STATUS);
 	wmb();
 }
@@ -2579,7 +2583,8 @@ static ssize_t cp_power_store(struct device *dev, struct device_attribute *attr,
 		if (!cp->clk_tables.num_tables && cp->ect_res_valid)
 			cpboot_load_ect_tables(cp);
 		ipc_base = cp->sbd.base;
-		cpboot_ipc_init_cmsg(ipc_base, cp->ds_det, &cp->clk_tables);
+		cpboot_ipc_init_cmsg(ipc_base, cp->ds_det, cp->sys_rev,
+				     &cp->clk_tables);
 		cpboot_zero_pktproc_hdr(cp);
 		cp->init_start_seen = false;
 		cp->phone_start_seen = false;
@@ -2704,6 +2709,35 @@ static ssize_t ds_det_store(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RW(ds_det);
 
+static ssize_t sys_rev_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	struct exynos_cpboot *cp = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", cp->sys_rev);
+}
+
+static ssize_t sys_rev_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct exynos_cpboot *cp = dev_get_drvdata(dev);
+	unsigned int val;
+	int ret;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
+	ret = kstrtouint(buf, 0, &val);
+	if (ret || val > CPBOOT_SBI_SYS_REV_MASK)
+		return ret ? ret : -EINVAL;
+
+	mutex_lock(&cp->lock);
+	cp->sys_rev = val;
+	mutex_unlock(&cp->lock);
+	return count;
+}
+static DEVICE_ATTR_RW(sys_rev);
+
 static ssize_t sbd_stats_show(struct device *dev, struct device_attribute *attr,
 			      char *buf)
 {
@@ -2739,6 +2773,7 @@ static struct attribute *cpboot_attrs[] = {
 	&dev_attr_cp_power.attr,
 	&dev_attr_sbd_enable.attr,
 	&dev_attr_ds_det.attr,
+	&dev_attr_sys_rev.attr,
 	&dev_attr_sbd_stats.attr,
 	NULL,
 };
