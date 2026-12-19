@@ -13,7 +13,7 @@
 
 ✅ works · 🟡 partial or opt-in · ⚪ not measured · 🔴 not working
 
-Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build `v103` (`main` `4e96a5b7b`, `#247`/`#248` flashed `2026-12-17T18:46Z`, `boot.img`/readback sha256 `d6b6ddca...d448`, `7.3.0-p3s-rescue #1 SMP PREEMPT 1797529990`, power-off [#244](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/244) owner test PASS `2026-12-17T19:33Z` on `v103`; prior `v102` flashed `2026-12-17T15:34Z` owner test failed), docs re-measured on `main` at `0b1ead97b` (newest measurement row `#188` `v103` volume-keys recheck; older than `main` HEAD; docs/host-test only since, 2026-12-17). Results do not transfer to other units or models.
+Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel (`0.59.0-1omnipha11`) and rudder (`0.59.0-1omnipha13`) session. Kernel `7.3.0-p3s-rescue`, deployed build `v103` (`main` `4e96a5b7b`, `#247`/`#248` flashed `2026-12-17T18:46Z`, `boot.img`/readback sha256 `d6b6ddca...d448`, `7.3.0-p3s-rescue #1 SMP PREEMPT 1797529990`, power-off [#244](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/244) owner test PASS `2026-12-17T19:33Z` on `v103`; prior `v102` flashed `2026-12-17T15:34Z` owner test failed), docs re-measured on `main` at `c3f0fc2bf` (newest measurement row `#188` `v103` volume-keys recheck; `#252` CP boot path measured on the same unit since; docs/host-test only since, 2026-12-19). Results do not transfer to other units or models.
 
 ## 🧱 Core
 
@@ -47,7 +47,8 @@ Measured on one unit with Debian trixie and the deck (`0.59.0-1omnipha17`), keel
 |---|---|---|---|
 | ✅ | Wi-Fi | BCM4389, WPA2, DHCP, SSH, reconnect; DE DFS-ETSI active (`phy#0` displays `99`) | Firmware not shipped (proprietary stock SM-G998B blobs staged locally via `P3S_WLAN_FW_DIR`, absent from `linux-firmware`/`firmware-brcm80211`, [#213](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/213)) |
 | ✅ | Bluetooth | `hci0` up in 2.6 s, BT 5.2, finds 46 devices; unproven stored bond unreachable | Active pairing proof, A2DP sink audio ([#215](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/215)) |
-| ⚪ | Modem | Not measured; Shannon `s5123ap` (`cpif`/`shmem`/`mailbox`/`dit`) has no mainline 7.3 driver (`CONFIG_WWAN` unset, only `cp_rmem` carveouts) | #195 |
+| 🟡 | Modem | CP (`s5123ap`) boots and SBD IPC is up via `exynos-cpboot` (`power_state=1`, `init_start=1`, `phone_start=1`); SIM read, PLMN/band lists, NV backup replay work; no cell search (REGIST cycles `0x21/0xff`, PLMN `000000`); CP crashes every 35–90 min (`DATA ABORT(BTL)`) | CP RF-cal load path missing + recurring CP abort ([#252](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/252)); mobile data ([#253](https://github.com/omnipha/linux-samsung-s21-exynos2100/issues/253)) |
+
 | ⚪ | GPS, NFC | Not measured; `pn547@2B` (`oscclk_nfc`) lacks mainline binding/clock and GNSS sits behind `BCM4773` SSP (`CONFIG_NFC`/`CONFIG_GNSS` unset) | #197 |
 
 ## 🔊 Media

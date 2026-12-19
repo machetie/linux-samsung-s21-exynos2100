@@ -1,6 +1,6 @@
 # Samsung Galaxy S21 Ultra (`p3s` / `mb011`) — Acceptance Matrix (Issues #12, #13, #47–#52, #54, #56, #58–#62, #70, #129, #136, #141, #143, #146, #147, #151, #155, #157–#160, #162–#165, #167, #169, #171, #173, #175, #177, #180, #186, #190, #192, #195, #197, #199, #201, #203, #205, #207, #209, #211, #213, #215, #217, #219, #221, #223, #225, #234, #244)
 
-Base commit: `3314d6d79` (older than `main` HEAD; docs/host-test only since; device runs `v103` `4e96a5b7b` flashed `2026-12-17T18:46Z` after `v102` `#244` owner test failed, `#244` owner power-off test PASS `2026-12-17T19:33Z` (#244 CLOSED); Touch ancestry `4e88e3efa` preserved).
+Base commit: `c3f0fc2bf` (docs/host-test only since; device runs `v103` `4e96a5b7b` flashed `2026-12-17T18:46Z` after `v102` `#244` owner test failed, `#244` owner power-off test PASS `2026-12-17T19:33Z` (#244 CLOSED); Touch ancestry `4e88e3efa` preserved).
 No secrets, PSKs, or new firmware binaries are stored in this document or repository.
 
 ## Summary Acceptance Table
