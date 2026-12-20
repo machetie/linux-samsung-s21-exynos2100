@@ -178,6 +178,8 @@ struct cpboot_toc_entry {
 #define CPBOOT_SBI_SYS_REV_MASK		0xffU
 #define CPBOOT_SBI_DS_DET_SHIFT		14
 #define CPBOOT_SBI_DS_DET_MASK		0x3U
+#define CPBOOT_SBI_EXT_BACKTRACE_SHIFT	17
+#define CPBOOT_SBI_EXT_BACKTRACE_MASK	0x1U
 #define CPBOOT_SBI_LCD_STATUS_SHIFT	27
 #define CPBOOT_SBI_LCD_STATUS_MASK	0x1U
 
@@ -363,6 +365,7 @@ struct exynos_cpboot {
 	unsigned int power_state;
 	unsigned int ds_det;
 	unsigned int sys_rev;
+	unsigned int ext_backtrace;
 	bool auto_handshake;
 	bool init_start_seen;
 	bool phone_start_seen;
@@ -1278,6 +1281,7 @@ static void cpboot_ipc_set_kerneltime(void __iomem *base)
 
 static void cpboot_ipc_init_cmsg(void __iomem *base, unsigned int ds_det,
 				 unsigned int sys_rev,
+				 unsigned int ext_backtrace,
 				 const struct cpboot_clk_tables *ct)
 {
 	u32 ap_status = 0;
@@ -1299,7 +1303,9 @@ static void cpboot_ipc_init_cmsg(void __iomem *base, unsigned int ds_det,
 	ap_status = ((ds_det & CPBOOT_SBI_DS_DET_MASK) <<
 		     CPBOOT_SBI_DS_DET_SHIFT) |
 		    ((sys_rev & CPBOOT_SBI_SYS_REV_MASK) <<
-		     CPBOOT_SBI_SYS_REV_SHIFT);
+		     CPBOOT_SBI_SYS_REV_SHIFT) |
+		    ((ext_backtrace & CPBOOT_SBI_EXT_BACKTRACE_MASK) <<
+		     CPBOOT_SBI_EXT_BACKTRACE_SHIFT);
 	writel(ap_status, base + CPBOOT_MBOX_AP2CP_STATUS);
 	wmb();
 }
@@ -2584,7 +2590,7 @@ static ssize_t cp_power_store(struct device *dev, struct device_attribute *attr,
 			cpboot_load_ect_tables(cp);
 		ipc_base = cp->sbd.base;
 		cpboot_ipc_init_cmsg(ipc_base, cp->ds_det, cp->sys_rev,
-				     &cp->clk_tables);
+				     cp->ext_backtrace, &cp->clk_tables);
 		cpboot_zero_pktproc_hdr(cp);
 		cp->init_start_seen = false;
 		cp->phone_start_seen = false;
@@ -2738,6 +2744,36 @@ static ssize_t sys_rev_store(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RW(sys_rev);
 
+static ssize_t ext_backtrace_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct exynos_cpboot *cp = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", cp->ext_backtrace);
+}
+
+static ssize_t ext_backtrace_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct exynos_cpboot *cp = dev_get_drvdata(dev);
+	unsigned int val;
+	int ret;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
+	ret = kstrtouint(buf, 0, &val);
+	if (ret || val > CPBOOT_SBI_EXT_BACKTRACE_MASK)
+		return ret ? ret : -EINVAL;
+
+	mutex_lock(&cp->lock);
+	cp->ext_backtrace = val;
+	mutex_unlock(&cp->lock);
+	return count;
+}
+static DEVICE_ATTR_RW(ext_backtrace);
+
 static ssize_t sbd_stats_show(struct device *dev, struct device_attribute *attr,
 			      char *buf)
 {
@@ -2774,6 +2810,7 @@ static struct attribute *cpboot_attrs[] = {
 	&dev_attr_sbd_enable.attr,
 	&dev_attr_ds_det.attr,
 	&dev_attr_sys_rev.attr,
+	&dev_attr_ext_backtrace.attr,
 	&dev_attr_sbd_stats.attr,
 	NULL,
 };

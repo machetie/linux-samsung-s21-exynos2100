@@ -945,6 +945,7 @@ static void run_post_handshake_tests(void)
 	cp.auto_handshake = true;
 	cp.ds_det = 1;
 	cp.sys_rev = 0x16U;
+	cp.ext_backtrace = 1U;
 	cp.mbox_base = mock_mbox;
 	cp.rmem[CPBOOT_RMEM_IPC].res.start = MOCK_IPC_BASE;
 	cp.rmem[CPBOOT_RMEM_IPC].res.end = MOCK_IPC_BASE + MOCK_IPC_SIZE - 1;
@@ -978,12 +979,19 @@ static void run_post_handshake_tests(void)
 	memset(ipc_base + CPBOOT_SRINFO_OFF, 0xff, CPBOOT_SRINFO_SIZE);
 	mock_ktime_sec = 1797600000LL;
 	mock_ktime_nsec = 123456789L;
-	cpboot_ipc_init_cmsg(ipc_base, cp.ds_det, cp.sys_rev, &cp.clk_tables);
+	cpboot_ipc_init_cmsg(ipc_base, cp.ds_det, cp.sys_rev, 0U, &cp.clk_tables);
+	assert(readl(ipc_base + CPBOOT_MBOX_AP2CP_STATUS) ==
+	       ((1U << CPBOOT_SBI_DS_DET_SHIFT) |
+		(0x16U << CPBOOT_SBI_SYS_REV_SHIFT)));
+	cpboot_ipc_init_cmsg(ipc_base, cp.ds_det, cp.sys_rev, cp.ext_backtrace,
+			     &cp.clk_tables);
 	cpboot_zero_pktproc_hdr(&cp);
 	assert(*pktproc_hdr == 0U);
 	assert(readl(ipc_base + CPBOOT_MBOX_AP2CP_STATUS) ==
 	       ((1U << CPBOOT_SBI_DS_DET_SHIFT) |
-		(0x16U << CPBOOT_SBI_SYS_REV_SHIFT)));
+		(0x16U << CPBOOT_SBI_SYS_REV_SHIFT) |
+		(1U << CPBOOT_SBI_EXT_BACKTRACE_SHIFT)));
+	assert((1U << CPBOOT_SBI_EXT_BACKTRACE_SHIFT) == 0x20000U);
 	assert(readl(ipc_base + CPBOOT_SRINFO_OFF) == 0U);
 	assert(readl(ipc_base + CPBOOT_SRINFO_OFF + CPBOOT_SRINFO_SIZE - 4U) == 0U);
 	assert(readl(ipc_base + CPBOOT_MBOX_AP2CP_KTIME_SEC) == 1797600000U);
