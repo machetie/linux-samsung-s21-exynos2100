@@ -1150,6 +1150,69 @@ static void run_post_handshake_tests(void)
 		memcpy(ipc + CPBOOT_CP_MAINLOG_TEXT_OFF, "a\x01\x7f" "b", 4);
 		assert(cpboot_handle_cp2ap_cmd(&cp, ipc_base, CPBOOT_CMD_CRASH_EXIT) == 0);
 	}
+
+	/* 19. PKTPROC_V2 SKTBUF DL init, drain, wrap, and invalid-desc drop */
+	{
+		uint8_t *pp = mock_cp_rmem1 + CPBOOT_SHMEM_PKTPROC_OFF;
+		u32 d0_lo, d0_hi, dlast_lo, dlast_hi;
+
+		cp.sbd.pp_base = pp;
+		cp.sbd.pp_buff_pbase = MOCK_IPC_BASE + CPBOOT_SHMEM_PKTPROC_OFF +
+				       CPBOOT_PKTPROC_BUFF_OFF;
+		cpboot_pktproc_init_dl(&cp);
+		assert(readl(pp + 0x00U) == CPBOOT_PKTPROC_HDR_WORD);
+		assert(readl(pp + CPBOOT_PKTPROC_INFO_DESC_PBASE) ==
+		       CPBOOT_PKTPROC_CP_BASE + CPBOOT_PKTPROC_DESC_OFF);
+		assert(readl(pp + CPBOOT_PKTPROC_INFO_NUM_DESC) ==
+		       CPBOOT_PKTPROC_NUM_DESC);
+		assert(readl(pp + CPBOOT_PKTPROC_INFO_BUFF_PBASE) ==
+		       CPBOOT_PKTPROC_CP_BASE + CPBOOT_PKTPROC_BUFF_OFF);
+		assert(readl(pp + CPBOOT_PKTPROC_INFO_FORE_PTR) ==
+		       CPBOOT_PKTPROC_NUM_DESC - 1U);
+		assert(readl(pp + CPBOOT_PKTPROC_INFO_REAR_PTR) == 0U);
+		d0_lo = readl(pp + CPBOOT_PKTPROC_DESC_OFF + 0x00U);
+		d0_hi = readl(pp + CPBOOT_PKTPROC_DESC_OFF + 0x04U);
+		assert((((u64)(d0_hi & 0xfU) << 32) | d0_lo) ==
+		       cp.sbd.pp_buff_pbase);
+		assert(((d0_hi >> 8) & 0xffU) == CPBOOT_PKTPROC_CTRL_HEAD);
+		dlast_lo = readl(pp + CPBOOT_PKTPROC_DESC_OFF +
+				 (CPBOOT_PKTPROC_NUM_DESC - 1U) *
+				 CPBOOT_PKTPROC_DESC_STRIDE + 0x00U);
+		dlast_hi = readl(pp + CPBOOT_PKTPROC_DESC_OFF +
+				 (CPBOOT_PKTPROC_NUM_DESC - 1U) *
+				 CPBOOT_PKTPROC_DESC_STRIDE + 0x04U);
+		assert((((u64)(dlast_hi & 0xfU) << 32) | dlast_lo) ==
+		       cp.sbd.pp_buff_pbase +
+		       (u64)(CPBOOT_PKTPROC_NUM_DESC - 1U) *
+		       CPBOOT_PKTPROC_MAX_PKT);
+		assert(((dlast_hi >> 8) & 0xffU) == CPBOOT_PKTPROC_CTRL_RINGEND);
+
+		/* Simulate 2 descriptors filled (slot 0 valid len, slot 1 invalid len) */
+		writel(0x00e58008U, pp + CPBOOT_PKTPROC_DESC_OFF + 0x04U);
+		writel(36U, pp + CPBOOT_PKTPROC_DESC_OFF + 0x08U);
+		writel(10U << 16, pp + CPBOOT_PKTPROC_DESC_OFF + 0x0cU);
+		writel(0x00000008U, pp + CPBOOT_PKTPROC_DESC_OFF + 16U + 0x04U);
+		writel(CPBOOT_PKTPROC_MAX_PKT + 1U,
+		       pp + CPBOOT_PKTPROC_DESC_OFF + 16U + 0x08U);
+		writel(2U, pp + CPBOOT_PKTPROC_INFO_REAR_PTR);
+		cpboot_pktproc_rx_drain(&cp.sbd);
+		assert(cp.sbd.pp_done_ptr == 2U);
+		assert(readl(pp + CPBOOT_PKTPROC_INFO_FORE_PTR) == 1U);
+		assert(cp.sbd.pp_rx_drops == 2U);
+		/* Status/w2/w3 cleared, HEAD ctrl preserved on slot 0 */
+		assert(readl(pp + CPBOOT_PKTPROC_DESC_OFF + 0x04U) ==
+		       ((upper_32_bits(cp.sbd.pp_buff_pbase) & 0xfU) |
+			(CPBOOT_PKTPROC_CTRL_HEAD << 8)));
+		assert(readl(pp + CPBOOT_PKTPROC_DESC_OFF + 0x08U) == 0U);
+		assert(readl(pp + CPBOOT_PKTPROC_DESC_OFF + 0x0cU) == 0U);
+		/* Out-of-range rear_ptr is ignored cleanly */
+		writel(CPBOOT_PKTPROC_NUM_DESC,
+		       pp + CPBOOT_PKTPROC_INFO_REAR_PTR);
+		cpboot_pktproc_rx_drain(&cp.sbd);
+		assert(cp.sbd.pp_done_ptr == 2U);
+		cp.sbd.pp_active = false;
+		cp.sbd.pp_base = NULL;
+	}
 }
 CEOF
 

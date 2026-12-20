@@ -156,6 +156,27 @@ struct cpboot_toc_entry {
 #define CPBOOT_ECT_MAGIC		0x41524150U
 #define CPBOOT_ECT_MAX_SIZE		(1024U * 1024U)
 #define CPBOOT_PKTPROC_HDR_ZERO_SZ	4096U
+#define CPBOOT_PKTPROC_CP_BASE		0x50800000U
+#define CPBOOT_PKTPROC_INFO_SIZE	0x00000100U
+#define CPBOOT_PKTPROC_DESC_OFF		0x00000100U
+#define CPBOOT_PKTPROC_BUFF_OFF		0x00100000U
+#define CPBOOT_PKTPROC_MAX_PKT		0x00000800U
+#define CPBOOT_PKTPROC_NUM_DESC		2048U
+#define CPBOOT_PKTPROC_DESC_STRIDE	16U
+#define CPBOOT_PKTPROC_BUFF_SIZE	((u64)CPBOOT_PKTPROC_NUM_DESC * \
+					 CPBOOT_PKTPROC_MAX_PKT)
+#define CPBOOT_PKTPROC_MAP_SIZE		(CPBOOT_PKTPROC_BUFF_OFF + \
+					 CPBOOT_PKTPROC_BUFF_SIZE)
+/* pktproc_info_v2: num_queues=1, desc_mode=SKTBUF(1), irq_mode=0 (shared). */
+#define CPBOOT_PKTPROC_HDR_WORD		(1U | (1U << 4) | (0U << 6) | \
+					 (CPBOOT_PKTPROC_MAX_PKT << 8))
+#define CPBOOT_PKTPROC_INFO_DESC_PBASE	0x04U
+#define CPBOOT_PKTPROC_INFO_NUM_DESC	0x08U
+#define CPBOOT_PKTPROC_INFO_BUFF_PBASE	0x0cU
+#define CPBOOT_PKTPROC_INFO_FORE_PTR	0x10U
+#define CPBOOT_PKTPROC_INFO_REAR_PTR	0x14U
+#define CPBOOT_PKTPROC_CTRL_HEAD	0x80U
+#define CPBOOT_PKTPROC_CTRL_RINGEND	0x08U
 #define CPBOOT_SRINFO_OFF		0xf800U
 #define CPBOOT_SRINFO_SIZE		0x0800U
 #define CPBOOT_SBD_DATA_OFF		0x10000U
@@ -330,6 +351,13 @@ struct cpboot_sbd {
 	struct mutex rx_lock;
 	void __iomem *base;
 	resource_size_t size;
+	void __iomem *pp_base;
+	u64 pp_buff_pbase;
+	u32 pp_done_ptr;
+	u32 pp_fore_shadow;
+	bool pp_active;
+	u64 pp_rx_frames;
+	u64 pp_rx_drops;
 	bool enabled;
 	unsigned int open_cnt;
 	struct work_struct rx_work;
@@ -1463,13 +1491,64 @@ static struct cpboot_rmnet_dev *cpboot_find_rmnet(struct cpboot_sbd *sbd,
 	return NULL;
 }
 
-static void cpboot_sbd_rx_multipdp(struct cpboot_sbd_ch *ch, u16 cur,
-				   u32 raw_len)
+static void cpboot_pktproc_write_desc(struct cpboot_sbd *sbd, u32 idx)
 {
-	struct cpboot_sbd *sbd = ch->sbd;
-	const struct cpboot_sbd_ch_cfg *cfg = ch->cfg;
-	u16 pkt_len = raw_len & 0xffffU;
-	u16 dst_ch = (raw_len >> 16) & 0xffffU;
+	u32 desc_off = CPBOOT_PKTPROC_DESC_OFF +
+		       idx * CPBOOT_PKTPROC_DESC_STRIDE;
+	u64 paddr = sbd->pp_buff_pbase + (u64)idx * CPBOOT_PKTPROC_MAX_PKT;
+	u32 ctrl = 0;
+
+	if (idx == 0U)
+		ctrl |= CPBOOT_PKTPROC_CTRL_HEAD;
+	if (idx == CPBOOT_PKTPROC_NUM_DESC - 1U)
+		ctrl |= CPBOOT_PKTPROC_CTRL_RINGEND;
+
+	writel(lower_32_bits(paddr), sbd->pp_base + desc_off + 0x00U);
+	writel((upper_32_bits(paddr) & 0xfU) | (ctrl << 8),
+	       sbd->pp_base + desc_off + 0x04U);
+	writel(0, sbd->pp_base + desc_off + 0x08U);
+	writel(0, sbd->pp_base + desc_off + 0x0cU);
+}
+
+static void cpboot_pktproc_init_dl(struct exynos_cpboot *cp)
+{
+	struct cpboot_sbd *sbd = &cp->sbd;
+	u32 i;
+
+	if (!sbd->pp_base)
+		return;
+
+	cpboot_zero_io(sbd->pp_base, 0,
+		       CPBOOT_PKTPROC_DESC_OFF +
+		       CPBOOT_PKTPROC_NUM_DESC * CPBOOT_PKTPROC_DESC_STRIDE);
+
+	for (i = 0; i < CPBOOT_PKTPROC_NUM_DESC; i++)
+		cpboot_pktproc_write_desc(sbd, i);
+
+	writel(CPBOOT_PKTPROC_CP_BASE + CPBOOT_PKTPROC_DESC_OFF,
+	       sbd->pp_base + CPBOOT_PKTPROC_INFO_DESC_PBASE);
+	writel(CPBOOT_PKTPROC_NUM_DESC,
+	       sbd->pp_base + CPBOOT_PKTPROC_INFO_NUM_DESC);
+	writel(CPBOOT_PKTPROC_CP_BASE + CPBOOT_PKTPROC_BUFF_OFF,
+	       sbd->pp_base + CPBOOT_PKTPROC_INFO_BUFF_PBASE);
+	writel(CPBOOT_PKTPROC_NUM_DESC - 1U,
+	       sbd->pp_base + CPBOOT_PKTPROC_INFO_FORE_PTR);
+	writel(0, sbd->pp_base + CPBOOT_PKTPROC_INFO_REAR_PTR);
+	wmb();
+	writel(CPBOOT_PKTPROC_HDR_WORD, sbd->pp_base + 0x00U);
+	wmb();
+
+	sbd->pp_done_ptr = 0;
+	sbd->pp_fore_shadow = CPBOOT_PKTPROC_NUM_DESC - 1U;
+	sbd->pp_rx_frames = 0;
+	sbd->pp_rx_drops = 0;
+	WRITE_ONCE(sbd->pp_active, true);
+}
+
+static void cpboot_rmnet_deliver(struct cpboot_sbd *sbd, u16 dst_ch,
+				 void __iomem *src, u16 pkt_len,
+				 u64 *rx_frames, u64 *rx_drops)
+{
 	struct cpboot_rmnet_dev *rnet = cpboot_find_rmnet(sbd, dst_ch);
 	struct net_device *ndev = rnet ? READ_ONCE(rnet->netdev) : NULL;
 	struct sk_buff *skb;
@@ -1478,21 +1557,19 @@ static void cpboot_sbd_rx_multipdp(struct cpboot_sbd_ch *ch, u16 cur,
 
 	if (!ndev || ndev->reg_state != NETREG_REGISTERED ||
 	    !netif_running(ndev)) {
-		ch->rx_drops++;
+		(*rx_drops)++;
 		return;
 	}
 
 	skb = netdev_alloc_skb_ip_align(ndev, pkt_len);
 	if (!skb) {
 		ndev->stats.rx_dropped++;
-		ch->rx_drops++;
+		(*rx_drops)++;
 		return;
 	}
 
 	rmb();
-	memcpy_fromio(skb_put(skb, pkt_len),
-		      sbd->base + ch->dl_data_off + cur * cfg->dl_buf_size,
-		      pkt_len);
+	memcpy_fromio(skb_put(skb, pkt_len), src, pkt_len);
 
 	ver = skb->data[0] >> 4;
 	if (ver == 4) {
@@ -1502,7 +1579,7 @@ static void cpboot_sbd_rx_multipdp(struct cpboot_sbd_ch *ch, u16 cur,
 	} else {
 		dev_kfree_skb_any(skb);
 		ndev->stats.rx_dropped++;
-		ch->rx_drops++;
+		(*rx_drops)++;
 		return;
 	}
 
@@ -1513,7 +1590,85 @@ static void cpboot_sbd_rx_multipdp(struct cpboot_sbd_ch *ch, u16 cur,
 
 	ndev->stats.rx_packets++;
 	ndev->stats.rx_bytes += pkt_len;
-	ch->rx_frames++;
+	(*rx_frames)++;
+}
+
+static void cpboot_sbd_rx_multipdp(struct cpboot_sbd_ch *ch, u16 cur,
+				   u32 raw_len)
+{
+	struct cpboot_sbd *sbd = ch->sbd;
+	const struct cpboot_sbd_ch_cfg *cfg = ch->cfg;
+	u16 pkt_len = raw_len & 0xffffU;
+	u16 dst_ch = (raw_len >> 16) & 0xffffU;
+
+	cpboot_rmnet_deliver(sbd, dst_ch,
+			     sbd->base + ch->dl_data_off +
+			     cur * cfg->dl_buf_size,
+			     pkt_len, &ch->rx_frames, &ch->rx_drops);
+}
+
+static void cpboot_pktproc_rx_drain(struct cpboot_sbd *sbd)
+{
+	u32 done, rear, drained = 0;
+
+	if (!READ_ONCE(sbd->pp_active) || !sbd->pp_base)
+		return;
+
+	if (readl(sbd->pp_base + 0x00U) != CPBOOT_PKTPROC_HDR_WORD)
+		return;
+
+	rear = readl(sbd->pp_base + CPBOOT_PKTPROC_INFO_REAR_PTR);
+	if (rear >= CPBOOT_PKTPROC_NUM_DESC) {
+		dev_warn_ratelimited(sbd->cp->dev,
+				     "PKTPROC DL invalid rear=%u\n", rear);
+		return;
+	}
+
+	done = sbd->pp_done_ptr;
+	while (done != rear && drained < CPBOOT_PKTPROC_NUM_DESC) {
+		u32 desc_off = CPBOOT_PKTPROC_DESC_OFF +
+			       done * CPBOOT_PKTPROC_DESC_STRIDE;
+		u32 lo, hi, w2, w3;
+		u64 paddr, off;
+		u16 pkt_len, ch_id;
+
+		rmb();
+		lo = readl(sbd->pp_base + desc_off + 0x00U);
+		hi = readl(sbd->pp_base + desc_off + 0x04U);
+		w2 = readl(sbd->pp_base + desc_off + 0x08U);
+		w3 = readl(sbd->pp_base + desc_off + 0x0cU);
+		paddr = ((u64)(hi & 0xfU) << 32) | lo;
+		pkt_len = w2 & 0xffffU;
+		ch_id = (w3 >> 16) & 0xffU;
+
+		if (pkt_len > 0 && pkt_len <= CPBOOT_PKTPROC_MAX_PKT &&
+		    paddr >= sbd->pp_buff_pbase &&
+		    (paddr - sbd->pp_buff_pbase) <=
+		    CPBOOT_PKTPROC_BUFF_SIZE - pkt_len) {
+			off = paddr - sbd->pp_buff_pbase;
+			cpboot_rmnet_deliver(sbd, ch_id,
+					     sbd->pp_base +
+					     CPBOOT_PKTPROC_BUFF_OFF + off,
+					     pkt_len, &sbd->pp_rx_frames,
+					     &sbd->pp_rx_drops);
+		} else {
+			sbd->pp_rx_drops++;
+		}
+
+		cpboot_pktproc_write_desc(sbd, done);
+		done = (done + 1U) % CPBOOT_PKTPROC_NUM_DESC;
+		drained++;
+	}
+
+	if (drained > 0) {
+		sbd->pp_done_ptr = done;
+		sbd->pp_fore_shadow = (sbd->pp_fore_shadow + drained) %
+				      CPBOOT_PKTPROC_NUM_DESC;
+		wmb();
+		writel(sbd->pp_fore_shadow,
+		       sbd->pp_base + CPBOOT_PKTPROC_INFO_FORE_PTR);
+		wmb();
+	}
 }
 
 static void cpboot_sbd_rx_char(struct cpboot_sbd_ch *ch, u16 cur, u16 pkt_len)
@@ -1618,6 +1773,8 @@ static void cpboot_sbd_rx_work(struct work_struct *work)
 		if (((ul_head + 1) % cfg->ul_slots) != ul_tail)
 			wake_up_interruptible_all(&ch->ul_wq);
 	}
+
+	cpboot_pktproc_rx_drain(sbd);
 
 	mutex_unlock(&sbd->rx_lock);
 }
@@ -1991,17 +2148,34 @@ static int cpboot_sbd_enable(struct exynos_cpboot *cp)
 
 	cpboot_sbd_write_tables(sbd);
 
+	if (resource_size(&ipc_rmem->res) >=
+	    CPBOOT_SHMEM_PKTPROC_OFF + CPBOOT_PKTPROC_MAP_SIZE) {
+		sbd->pp_buff_pbase = ipc_rmem->res.start +
+				     CPBOOT_SHMEM_PKTPROC_OFF +
+				     CPBOOT_PKTPROC_BUFF_OFF;
+		sbd->pp_base = ioremap_wc(ipc_rmem->res.start +
+					  CPBOOT_SHMEM_PKTPROC_OFF,
+					  CPBOOT_PKTPROC_MAP_SIZE);
+		if (!sbd->pp_base)
+			dev_warn(cp->dev,
+				 "PKTPROC DL ioremap failed; SBD-only DL\n");
+	}
+
 	ret = cpboot_sbd_register_devs(sbd);
 	if (ret)
 		goto err_unmap;
 
 	WRITE_ONCE(sbd->enabled, true);
 	mutex_unlock(&sbd->enable_lock);
-	dev_info(cp->dev, "SBD IPC enabled (%u ch, %u netdevs)\n",
-		 CPBOOT_SBD_NUM_CH, CPBOOT_SBD_NUM_NETDEVS);
+	dev_info(cp->dev, "SBD IPC enabled (%u ch, %u netdevs, pktproc_dl=%u)\n",
+		 CPBOOT_SBD_NUM_CH, CPBOOT_SBD_NUM_NETDEVS, !!sbd->pp_base);
 	return 0;
 
 err_unmap:
+	if (sbd->pp_base) {
+		iounmap(sbd->pp_base);
+		sbd->pp_base = NULL;
+	}
 	iounmap(sbd->base);
 	sbd->base = NULL;
 	mutex_unlock(&sbd->enable_lock);
@@ -2017,6 +2191,7 @@ static void cpboot_sbd_disable(struct exynos_cpboot *cp)
 		mutex_unlock(&sbd->enable_lock);
 		return;
 	}
+	WRITE_ONCE(sbd->pp_active, false);
 	WRITE_ONCE(sbd->enabled, false);
 	mutex_unlock(&sbd->enable_lock);
 
@@ -2024,6 +2199,12 @@ static void cpboot_sbd_disable(struct exynos_cpboot *cp)
 	cpboot_sbd_unregister_devs(sbd);
 
 	mutex_lock(&sbd->enable_lock);
+	if (sbd->pp_base) {
+		cpboot_zero_io(sbd->pp_base, 0, CPBOOT_PKTPROC_INFO_SIZE);
+		wmb();
+		iounmap(sbd->pp_base);
+		sbd->pp_base = NULL;
+	}
 	if (sbd->base) {
 		iounmap(sbd->base);
 		sbd->base = NULL;
@@ -2592,6 +2773,7 @@ static ssize_t cp_power_store(struct device *dev, struct device_attribute *attr,
 		cpboot_ipc_init_cmsg(ipc_base, cp->ds_det, cp->sys_rev,
 				     cp->ext_backtrace, &cp->clk_tables);
 		cpboot_zero_pktproc_hdr(cp);
+		cpboot_pktproc_init_dl(cp);
 		cp->init_start_seen = false;
 		cp->phone_start_seen = false;
 		cp->cap_valid = false;
@@ -2797,6 +2979,15 @@ static ssize_t sbd_stats_show(struct device *dev, struct device_attribute *attr,
 				     ch->cfg->dev_name, ch->cfg->ch_id,
 				     ur, uw, dr, dw,
 				     ch->rx_frames, ch->tx_frames, ch->rx_drops);
+	}
+	if (READ_ONCE(sbd->pp_active) && sbd->pp_base) {
+		u32 fp = readl(sbd->pp_base + CPBOOT_PKTPROC_INFO_FORE_PTR);
+		u32 rp = readl(sbd->pp_base + CPBOOT_PKTPROC_INFO_REAR_PTR);
+
+		len += sysfs_emit_at(buf, len,
+				     "pktproc_dl fore=%u rear=%u done=%u rx=%llu drops=%llu\n",
+				     fp, rp, sbd->pp_done_ptr,
+				     sbd->pp_rx_frames, sbd->pp_rx_drops);
 	}
 	return len;
 }
