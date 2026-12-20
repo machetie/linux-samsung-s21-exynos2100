@@ -227,12 +227,16 @@ main = s.split('if [ "${P3S_INIT_SOURCE_ONLY:-0}" = "1" ]; then', 1)[1]
 i_drop = main.index("start_dropbear")
 i_acm = main.index("spawn_acm_shell")
 i_ufs = main.index("load_ufs_modules")
-sys.exit(0 if i_drop < i_acm < i_ufs else 1)
+i_sw = main.index("try_switch_root")
+pre_ufs = main[i_acm:i_ufs]
+if 'if [ "${GADGET_STATUS}" = "0" ]; then' in pre_ufs:
+    sys.exit(2)
+sys.exit(0 if i_drop < i_acm < i_ufs < i_sw else 1)
 PYEOF
 then
-	ok "/init loads UFS modules strictly after start_dropbear and spawn_acm_shell"
+	ok "/init loads UFS modules unconditionally after start_dropbear and spawn_acm_shell"
 else
-	bad "/init does not order load_ufs_modules after dropbear and spawn_acm_shell"
+	bad "/init does not load UFS modules unconditionally after dropbear and spawn_acm_shell"
 fi
 if [ -x "$(command -v qemu-aarch64 || true)" ]; then
 	if QEMU_LD_PREFIX="${CPIO_DIR}" qemu-aarch64 "${CPIO_DIR}/sbin/e2fsck" -V >/dev/null 2>&1; then

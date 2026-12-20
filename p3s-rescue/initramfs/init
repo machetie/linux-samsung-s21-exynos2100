@@ -486,12 +486,13 @@ spawn_acm_shell() {
 }
 spawn_acm_shell
 
-if [ "${GADGET_STATUS}" = "0" ]; then
-    load_ufs_modules || true
-    if [ -x /usr/sbin/p3s-blockmap ] && [ -d /sys/class/block/sda ]; then
-        p3s-blockmap >/dev/kmsg 2>&1 || true
-        [ -e /dev/block/by-name/boot ] && BLOCKMAP_MAPPED=1
-    fi
+if [ "${GADGET_STATUS}" != "0" ]; then
+    log "gadget unavailable (stage=${GADGET_STATUS}); loading UFS modules anyway so rootfs can boot"
+fi
+load_ufs_modules || true
+if [ -x /usr/sbin/p3s-blockmap ] && [ -d /sys/class/block/sda ]; then
+    p3s-blockmap >/dev/kmsg 2>&1 || true
+    [ -e /dev/block/by-name/boot ] && BLOCKMAP_MAPPED=1
 fi
 
 # Post-USB-SSH bounded activation of Exynos2100 PCIe0 stages (issue #52).
