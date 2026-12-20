@@ -1,0 +1,1273 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0
+"""Persistent AP-side RFS/SIPC/rmnet daemon for Samsung Exynos 2100 (p3s).
+
+Owns /dev/umts_rfs0, /dev/umts_ipc0, and /dev/umts_ipc1, boots the s5123ap CP
+via exynos-cpboot using read-only radio/efs partitions and a tmpfs NV working
+copy, registers (LTE first with automatic GSM/UMTS fallback in auto mode),
+activates PDP context 1, and configures rmnet0 with IPv4, default route, and
+DNS so normal Linux applications work with NetworkManager or plain ip route.
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import hashlib
+import ipaddress
+import json
+import os
+import select
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+MODEM_SYS = "/sys/devices/platform/soc@0/14020000.modem"
+RADIO_DEV = "/dev/disk/by-partlabel/radio"
+EFS_DEV = "/dev/disk/by-partlabel/efs"
+CP_RMEM0 = "/dev/cp_rmem0"
+CP_RMEM1 = "/dev/cp_rmem1"
+CP_MEM_BASE = 0x40000000
+DEV_RFS = "/dev/umts_rfs0"
+DEV_IPC = {0: "/dev/umts_ipc0", 1: "/dev/umts_ipc1"}
+CH_IPC = {0: 235, 1: 236}
+CH_RFS = 245
+FLL_FD = 0x11
+MAX_NV_SIZE = 0x100000
+SALT = b"Samsung_Android_RIL"
+DEFAULT_CONFIG = "/etc/default/p3s-modem"
+DEFAULT_RUNTIME_DIR = "/run/p3s-modem"
+DEFAULT_NM_CONN = "p3s-modem"
+DEFAULT_IFACE = "rmnet0"
+DEFAULT_CID = 1
+DEFAULT_METRIC = 700
+DEFAULT_SYS_REV = 0x16
+DEFAULT_DS_DET = 1
+DEFAULT_LTE_WAIT = 30.0
+DEFAULT_REG_WAIT = 55.0
+DEFAULT_SIM_WAIT = 35.0
+DEFAULT_IP_WAIT = 20.0
+DEFAULT_BOOT_WAIT = 15.0
+MAX_REACTIVATE_RETRIES = 3
+
+RAT_LTE = 33
+REG_OK = (2, 5, 6)  # home, roaming, SMS-only/registered? Wait: 2=home, 5=roaming, 6=emerg/roaming
+
+
+def log(msg: str) -> None:
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    print(f"{ts} p3s-modemd: {msg}", flush=True)
+
+
+def read_text(path: str) -> str:
+    with open(path, "r", encoding="utf-8") as fh:
+        return fh.read().strip()
+
+
+def write_text(path: str, val: str) -> None:
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(str(val))
+
+
+def parse_env_file(path: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not path or not os.path.isfile(path):
+        return out
+    with open(path, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            if k:
+                out[k] = v
+    return out
+
+
+def validate_apn(apn: str) -> str:
+    apn = apn.strip()
+    if not apn or len(apn) > 100:
+        raise ValueError(f"invalid APN length: {len(apn)}")
+    for ch in apn:
+        code = ord(ch)
+        if code < 0x21 or code > 0x7E or ch in (" ", "\t", "\r", "\n"):
+            raise ValueError("APN contains invalid character")
+    return apn
+
+
+def validate_ipv4(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    try:
+        addr = ipaddress.IPv4Address(raw)
+    except ipaddress.AddressValueError:
+        return None
+    if addr.is_unspecified or addr.is_multicast or addr.is_loopback:
+        return None
+    return str(addr)
+
+
+def load_config(path: str) -> dict[str, object]:
+    file_cfg = parse_env_file(path)
+
+    def get(key: str, default: str) -> str:
+        return os.environ.get(key, file_cfg.get(key, default))
+
+    mode = get("P3S_MODEM_MODE", "auto").lower()
+    if mode not in ("auto", "lte", "gsm"):
+        raise ValueError(f"invalid P3S_MODEM_MODE: {mode!r}")
+
+    backend = get("P3S_MODEM_NET_BACKEND", "auto").lower()
+    if backend not in ("auto", "nm", "ip"):
+        raise ValueError(f"invalid P3S_MODEM_NET_BACKEND: {backend!r}")
+
+    return {
+        "apn": validate_apn(get("P3S_MODEM_APN", "internet")),
+        "mode": mode,
+        "net_backend": backend,
+        "metric": int(get("P3S_MODEM_METRIC", str(DEFAULT_METRIC))),
+        "sys_rev": int(get("P3S_MODEM_SYS_REV", str(DEFAULT_SYS_REV)), 0),
+        "ds_det": int(get("P3S_MODEM_DS_DET", str(DEFAULT_DS_DET)), 0),
+        "cid": int(get("P3S_MODEM_CID", str(DEFAULT_CID))),
+        "iface": get("P3S_MODEM_IFACE", DEFAULT_IFACE),
+        "nm_conn": get("P3S_MODEM_NM_CONN", DEFAULT_NM_CONN),
+        "modem_sys": get("P3S_MODEM_SYS", MODEM_SYS),
+        "radio_dev": get("P3S_MODEM_RADIO_DEV", RADIO_DEV),
+        "efs_dev": get("P3S_MODEM_EFS_DEV", EFS_DEV),
+        "runtime_dir": get("P3S_MODEM_RUNTIME_DIR", DEFAULT_RUNTIME_DIR),
+        "lte_wait": float(get("P3S_MODEM_LTE_WAIT", str(DEFAULT_LTE_WAIT))),
+        "reg_wait": float(get("P3S_MODEM_REG_WAIT", str(DEFAULT_REG_WAIT))),
+        "sim_wait": float(get("P3S_MODEM_SIM_WAIT", str(DEFAULT_SIM_WAIT))),
+        "ip_wait": float(get("P3S_MODEM_IP_WAIT", str(DEFAULT_IP_WAIT))),
+        "boot_wait": float(get("P3S_MODEM_BOOT_WAIT", str(DEFAULT_BOOT_WAIT))),
+        "dns_priority": int(get("P3S_MODEM_DNS_PRIORITY", "200")),
+    }
+
+
+def parse_status_kv(raw: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for tok in raw.split():
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            out[k] = v
+    return out
+
+
+def salted_md5(data: bytes) -> str:
+    return hashlib.md5(data + SALT).hexdigest()
+
+
+def read_toc(path: str) -> dict[str, dict[str, int]]:
+    with open(path, "rb") as fh:
+        data = fh.read(512)
+    if len(data) < 512:
+        raise RuntimeError(f"short TOC read from {path}")
+    entries: dict[str, dict[str, int]] = {}
+    for off in range(0, 512, 32):
+        raw_name = data[off:off + 12].split(b"\x00", 1)[0]
+        if not raw_name:
+            break
+        name = raw_name.decode("ascii")
+        img_off, mem_off, size, crc, eid = struct.unpack("<5I", data[off + 12:off + 32])
+        entries[name] = {
+            "img_off": img_off,
+            "mem_off": mem_off,
+            "size": size,
+            "crc": crc,
+            "id": eid,
+        }
+    return entries
+
+
+def read_efs_ro(efs_dev: str, filename: str) -> bytes:
+    if not filename.startswith("/"):
+        filename = "/" + filename
+    return subprocess.check_output(
+        ["debugfs", "-R", f"cat {filename}", efs_dev],
+        env={**os.environ, "PAGER": "cat"},
+        stdin=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+
+
+def write_cp_rmem(offset: int, data: bytes, path: str = CP_RMEM0) -> None:
+    if offset < 0:
+        raise ValueError(f"negative cp_rmem offset: {offset:#x}")
+    with open(path, "r+b", buffering=0) as fh:
+        fh.seek(offset)
+        mv = memoryview(data)
+        sent = 0
+        chunk = 1024 * 1024
+        while sent < len(mv):
+            n = fh.write(mv[sent:sent + chunk])
+            if not n:
+                raise RuntimeError(f"short write at {offset + sent:#x}")
+            sent += n
+
+
+def read_cp_rmem(offset: int, size: int, path: str = CP_RMEM0) -> bytes:
+    with open(path, "rb", buffering=0) as fh:
+        fh.seek(offset)
+        out = bytearray()
+        while len(out) < size:
+            chunk = fh.read(min(1024 * 1024, size - len(out)))
+            if not chunk:
+                break
+            out += chunk
+    return bytes(out)
+
+
+def load_fw_with_nv(
+    radio_dev: str,
+    toc: dict[str, dict[str, int]],
+    nv_bytes: bytes,
+    expected_md5: str,
+) -> None:
+    with open(radio_dev, "rb") as rf:
+        rf.seek(0, os.SEEK_END)
+        radio_size = rf.tell()
+        for key in ("TOC", "BOOT", "INFO", "MAIN", "VSS"):
+            entry = toc[key]
+            if entry["img_off"] + entry["size"] > radio_size:
+                raise RuntimeError(f"TOC entry {key} exceeds radio size")
+            rf.seek(entry["img_off"])
+            blob = rf.read(entry["size"])
+            if len(blob) != entry["size"]:
+                raise RuntimeError(f"short read {key}: {len(blob)} != {entry['size']}")
+            write_cp_rmem(entry["mem_off"] - CP_MEM_BASE, blob)
+    nv_entry = toc["NV"]
+    if len(nv_bytes) > nv_entry["size"]:
+        raise RuntimeError(f"NV too large: {len(nv_bytes)} > {nv_entry['size']}")
+    nv_off = nv_entry["mem_off"] - CP_MEM_BASE
+    write_cp_rmem(nv_off, nv_bytes)
+    rb = read_cp_rmem(nv_off, len(nv_bytes))
+    rb_md5 = salted_md5(rb)
+    if rb_md5 != expected_md5:
+        raise RuntimeError(f"NV readback mismatch: {rb_md5} != {expected_md5}")
+    log(f"FW+NV loaded (nv_len={len(nv_bytes)} salted_md5={rb_md5[:12]})")
+
+
+def umts_boot0_handshake(cp_rmem1: str = CP_RMEM1) -> None:
+    with open(cp_rmem1, "r+b", buffering=0) as fh:
+        fh.seek(0x20)
+        tx_h, _tx_t, _rx_h, rx_t = struct.unpack("<4I", fh.read(16))
+
+        def tx_pkt(val: int) -> None:
+            nonlocal tx_h
+            pkt = struct.pack("<BBHI", 0x7F, 0xD7, 8, val)
+            fh.seek(0x3000 + tx_h)
+            fh.write(pkt)
+            tx_h += 8
+            fh.seek(0x20)
+            fh.write(struct.pack("<I", tx_h))
+
+        def wait_rx(expect_val: int, timeout: float = 5.0) -> None:
+            nonlocal rx_t
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                fh.seek(0x28)
+                cur_rx_h = struct.unpack("<I", fh.read(4))[0]
+                if cur_rx_h >= rx_t + 8:
+                    fh.seek(0x200000 + rx_t)
+                    _cfg, _ch, _ln, val = struct.unpack("<BBHI", fh.read(8))
+                    rx_t += 8
+                    fh.seek(0x2C)
+                    fh.write(struct.pack("<I", rx_t))
+                    if val != expect_val:
+                        raise RuntimeError(
+                            f"boot0 expected {expect_val:#x}, got {val:#x}"
+                        )
+                    return
+                time.sleep(0.01)
+            raise TimeoutError(f"boot0 timeout waiting for {expect_val:#x}")
+
+        tx_pkt(0x900D)
+        wait_rx(0xA00D)
+        tx_pkt(0x9F00)
+        wait_rx(0xAF00)
+
+
+# ---------- SIPC5 framing and GPRS payload helpers ----------
+
+
+def sipc_link_frame(ch: int, payload: bytes) -> bytes:
+    return struct.pack("<BBH", 0xF8, ch, 4 + len(payload)) + payload
+
+
+def fmt_frame(idx: int, mc: int, sc: int, tp: int, seq: int, payload: bytes = b"") -> bytes:
+    fmt_len = 7 + len(payload)
+    body = struct.pack("<HBBBBB", fmt_len, seq & 0xFF, 0, mc, sc, tp) + payload
+    return sipc_link_frame(CH_IPC[idx], body)
+
+
+def rfs_link_frame(cmd: int, rid: int, params: bytes) -> bytes:
+    mlen = 6 + len(params)
+    return sipc_link_frame(CH_RFS, struct.pack("<IBB", mlen, cmd, rid) + params)
+
+
+def lte_attach_payload(
+    apn: bytes,
+    proto: int = 2,
+    req_flag: int = 1,
+    auth: int = 0,
+    roam_proto: int | None = None,
+) -> bytes:
+    if len(apn) > 100:
+        raise ValueError("APN exceeds 100 bytes")
+    p = bytearray(330)
+    p[0] = req_flag
+    p[1] = 1
+    p[2] = proto
+    p[3:3 + len(apn)] = apn
+    p[327] = auth
+    p[328] = proto if roam_proto is None else roam_proto
+    return bytes(p)
+
+
+def define_pdp_payload(cid: int = 1, proto: int = 2, apn: bytes = b"internet") -> bytes:
+    if len(apn) > 100:
+        raise ValueError("APN exceeds 100 bytes")
+    p = bytearray(142)
+    p[0] = 1
+    p[1] = cid
+    p[2] = proto
+    p[3:3 + len(apn)] = apn
+    p[139] = 1
+    return bytes(p)
+
+
+def set_pdp_activate_payload(cid: int = 1, enable: int = 1) -> bytes:
+    p = bytearray(103)
+    p[0] = enable
+    p[1] = cid
+    return bytes(p)
+
+
+def parse_serving(pay: bytes) -> dict[str, object]:
+    if len(pay) < 9:
+        return {"raw_len": len(pay), "sel": 0, "reg": 0, "rat": 0, "plmn": ""}
+    return {
+        "sel": pay[0],
+        "reg": pay[1],
+        "rat": pay[2],
+        "plmn": pay[3:9].decode("ascii", "replace").rstrip("\x00#"),
+        "lac": int.from_bytes(pay[9:11], "little") if len(pay) >= 11 else 0,
+        "cid": int.from_bytes(pay[11:13], "little") if len(pay) >= 13 else 0,
+    }
+
+
+def parse_ip_cfg(pay: bytes) -> dict[str, object] | None:
+    if len(pay) < 15:
+        return None
+    cid = pay[0]
+    field = pay[1] | (pay[2] << 8)
+    ip4 = validate_ipv4(ipaddress.IPv4Address(pay[3:7]).compressed) if (field & 0x01) else None
+    dns1 = validate_ipv4(ipaddress.IPv4Address(pay[7:11]).compressed) if (field & 0x02) else None
+    dns2 = validate_ipv4(ipaddress.IPv4Address(pay[11:15]).compressed) if (field & 0x04) else None
+    dns = [d for d in (dns1, dns2) if d]
+    return {"cid": cid, "field": field, "ip4": ip4, "dns1": dns1, "dns2": dns2, "dns": dns}
+
+
+class SipcDeframer:
+    """Streaming SIPC5 link deframer (len includes the 4-byte link header)."""
+
+    def __init__(self, max_len: int = 0x8000) -> None:
+        self.buf = bytearray()
+        self.max_len = max_len
+        self.resyncs = 0
+
+    def feed(self, data: bytes) -> list[bytes]:
+        frames: list[bytes] = []
+        self.buf += data
+        while len(self.buf) >= 4:
+            cfg = self.buf[0]
+            ln = self.buf[2] | (self.buf[3] << 8)
+            if cfg != 0xF8 or ln < 6 or ln > self.max_len:
+                self.resyncs += 1
+                self.buf.pop(0)
+                continue
+            if len(self.buf) < ln:
+                break
+            frames.append(bytes(self.buf[:ln]))
+            del self.buf[:ln]
+        return frames
+
+
+class RfsResponder:
+    """AP-side RFS protocol handler backed by a working NV copy and FLL.bin."""
+
+    def __init__(self, nv_path: str, fll_data: bytes, max_nv_size: int = MAX_NV_SIZE) -> None:
+        self.nv_path = nv_path
+        self.fll_data = fll_data
+        self.max_nv_size = max_nv_size
+        self.link = SipcDeframer(max_len=0x8000)
+        self.msgbuf = bytearray()
+        self.counts: dict[int, int] = {}
+        self.resyncs = 0
+        self.open_offsets: dict[int, int] = {}
+        self.fll_seen = False
+
+    def feed(self, raw: bytes) -> list[bytes]:
+        replies: list[bytes] = []
+        for frame in self.link.feed(raw):
+            self.msgbuf += frame[4:]
+        while len(self.msgbuf) >= 6:
+            mlen = struct.unpack_from("<I", self.msgbuf, 0)[0]
+            if mlen < 6 or mlen > 0x80000:
+                self.resyncs += 1
+                self.msgbuf.pop(0)
+                continue
+            if len(self.msgbuf) < mlen:
+                break
+            msg = bytes(self.msgbuf[:mlen])
+            del self.msgbuf[:mlen]
+            rep = self.handle_msg(msg)
+            if rep is not None:
+                replies.append(rep)
+        return replies
+
+    def total_resyncs(self) -> int:
+        return self.link.resyncs + self.resyncs
+
+    def _safe_extract_path(self, body: bytes) -> str | None:
+        if len(body) < 8:
+            return None
+        plen = struct.unpack_from("<I", body, 4)[0]
+        if plen > len(body) - 8 or plen > 512:
+            return None
+        raw = body[8:8 + plen].split(b"\x00", 1)[0]
+        return raw.decode("utf-8", "replace")
+
+    def _is_fll_path(self, path: str | None) -> bool:
+        if not path:
+            return False
+        norm = path.replace("\\", "/")
+        parts = [p for p in norm.split("/") if p]
+        if not parts or ".." in parts:
+            return False
+        return parts[-1].lower() == "fll.bin"
+
+    def handle_msg(self, msg: bytes) -> bytes | None:
+        _mlen, cmd, rid = struct.unpack_from("<IBB", msg, 0)
+        body = msg[6:]
+        self.counts[cmd] = self.counts.get(cmd, 0) + 1
+
+        if cmd == 0x11:  # OPEN_FILE
+            path = self._safe_extract_path(body)
+            if self._is_fll_path(path):
+                self.open_offsets[FLL_FD] = 0
+                self.fll_seen = True
+                log(f"RFS OPEN_FILE id={rid} FLL.bin -> fd=0x{FLL_FD:02x}")
+                return rfs_link_frame(0x11, rid, struct.pack("<iI", FLL_FD, 0))
+            log(f"RFS OPEN_FILE id={rid} denied path={path!r}")
+            return rfs_link_frame(0x11, rid, struct.pack("<iI", -1, errno.ENOENT))
+
+        if cmd == 0x03:  # READ_FILE
+            if len(body) < 8:
+                return rfs_link_frame(0x03, rid, struct.pack("<II", 0, errno.EINVAL))
+            ffd, n = struct.unpack_from("<iI", body, 0)
+            if ffd == FLL_FD and ffd in self.open_offsets:
+                pos = self.open_offsets[ffd]
+                data = self.fll_data[pos:pos + n]
+                self.open_offsets[ffd] = pos + len(data)
+                return rfs_link_frame(0x03, rid, struct.pack("<II", len(data), 0) + data)
+            return rfs_link_frame(0x03, rid, struct.pack("<II", 0, errno.EBADF))
+
+        if cmd == 0x05:  # LSEEK
+            if len(body) < 12:
+                return rfs_link_frame(0x05, rid, struct.pack("<IiI", 0, -1, errno.EINVAL))
+            ffd, off, whence = struct.unpack_from("<iiI", body, 0)
+            if ffd != FLL_FD or ffd not in self.open_offsets:
+                return rfs_link_frame(0x05, rid, struct.pack("<IiI", 0, -1, errno.EBADF))
+            if whence == os.SEEK_SET:
+                new_pos = off
+            elif whence == os.SEEK_CUR:
+                new_pos = self.open_offsets[ffd] + off
+            elif whence == os.SEEK_END:
+                new_pos = len(self.fll_data) + off
+            else:
+                return rfs_link_frame(0x05, rid, struct.pack("<IiI", 0, -1, errno.EINVAL))
+            if new_pos < 0 or new_pos > len(self.fll_data):
+                return rfs_link_frame(0x05, rid, struct.pack("<IiI", 0, -1, errno.EINVAL))
+            self.open_offsets[ffd] = new_pos
+            return rfs_link_frame(0x05, rid, struct.pack("<IiI", 0, new_pos, 0))
+
+        if cmd == 0x06:  # CLOSE
+            if len(body) >= 4:
+                ffd = struct.unpack_from("<i", body, 0)[0]
+                self.open_offsets.pop(ffd, None)
+            return rfs_link_frame(0x06, rid, struct.pack("<iI", 0, 0))
+
+        if cmd in (0x13, 0x0A):  # GET_HANDLE_INFO / GET_FILE_INFO
+            return rfs_link_frame(
+                cmd,
+                rid,
+                struct.pack("<iII", 0, 2, len(self.fll_data)) + bytes(26),
+            )
+
+        if cmd == 0x08:  # GET_FILE
+            path = self._safe_extract_path(body)
+            data = self.fll_data if self._is_fll_path(path) else b""
+            err = 0 if data else errno.ENOENT
+            return rfs_link_frame(0x08, rid, struct.pack("<II", len(data), err) + data)
+
+        if cmd == 0x02:  # NV_WRITE_ITEM -> tmpfs working copy only
+            if len(body) < 8:
+                return rfs_link_frame(0x02, rid, struct.pack("<BII", 0, 0, 0))
+            off, n = struct.unpack_from("<II", body, 0)
+            if n > len(body) - 8 or off + n > self.max_nv_size:
+                log(f"RFS NV_WRITE rejected id={rid} off={off:#x} n={n}")
+                return rfs_link_frame(0x02, rid, struct.pack("<BII", 0, off, 0))
+            data = body[8:8 + n]
+            with open(self.nv_path, "r+b") as nf:
+                nf.seek(off)
+                nf.write(data)
+                nf.flush()
+            with open(self.nv_path, "rb") as nf:
+                h = salted_md5(nf.read())
+            with open(self.nv_path + ".md5", "w", encoding="utf-8") as mf:
+                mf.write(h)
+            log(f"RFS NV_WRITE id={rid} off={off:#x} len={len(data)} salted={h[:8]}")
+            return rfs_link_frame(0x02, rid, struct.pack("<BII", 1, off, len(data)))
+
+        if cmd == 0x01:  # NV_READ_ITEM
+            if len(body) < 8:
+                return rfs_link_frame(0x01, rid, struct.pack("<BII", 0, 0, 0))
+            off, n = struct.unpack_from("<II", body, 0)
+            if off + n > self.max_nv_size:
+                return rfs_link_frame(0x01, rid, struct.pack("<BII", 0, off, 0))
+            with open(self.nv_path, "rb") as nf:
+                nf.seek(off)
+                data = nf.read(n)
+            return rfs_link_frame(0x01, rid, struct.pack("<BII", 1, off, len(data)) + data)
+
+        log(f"RFS unhandled cmd={cmd:#04x} id={rid} len={len(body)}")
+        return None
+
+
+# ---------- Network configuration (NetworkManager + plain ip route) ----------
+
+
+def build_nm_commands(
+    conn: str,
+    iface: str,
+    ip4: str,
+    dns: list[str],
+    metric: int,
+    dns_priority: int,
+) -> list[list[str]]:
+    cmds = [
+        ["nmcli", "device", "set", iface, "managed", "yes"],
+        ["nmcli", "connection", "delete", conn],
+    ]
+    add_cmd = [
+        "nmcli", "connection", "add",
+        "type", "generic",
+        "ifname", iface,
+        "con-name", conn,
+        "connection.autoconnect", "no",
+        "ipv4.method", "manual",
+        "ipv4.addresses", f"{ip4}/32",
+        "ipv4.gateway", "0.0.0.0",
+        "ipv4.never-default", "no",
+        "ipv4.route-metric", str(metric),
+        "ipv4.dns-priority", str(dns_priority),
+    ]
+    if dns:
+        add_cmd += ["ipv4.dns", ",".join(dns)]
+        routes = [f"{d}/32 0.0.0.0" for d in dns]
+        add_cmd += ["ipv4.routes", ",".join(routes)]
+    cmds.append(add_cmd)
+    cmds.append(["nmcli", "connection", "up", conn])
+    return cmds
+
+
+def build_ip_commands(
+    iface: str,
+    ip4: str,
+    dns: list[str],
+    metric: int,
+) -> list[list[str]]:
+    cmds = [
+        ["ip", "link", "set", iface, "up"],
+        ["ip", "addr", "flush", "dev", iface],
+        ["ip", "addr", "add", f"{ip4}/32", "dev", iface],
+        ["ip", "route", "replace", "default", "dev", iface, "src", ip4, "metric", str(metric)],
+    ]
+    for d in dns:
+        cmds.append(["ip", "route", "replace", f"{d}/32", "dev", iface, "src", ip4])
+    return cmds
+
+
+class NetConfigurator:
+    """Applies and cleans up rmnet0 IPv4, default route, and DNS."""
+
+    def __init__(self, cfg: dict[str, object]) -> None:
+        self.iface = str(cfg["iface"])
+        self.conn = str(cfg["nm_conn"])
+        self.metric = int(cfg["metric"])
+        self.dns_priority = int(cfg["dns_priority"])
+        self.backend_pref = str(cfg["net_backend"])
+        self.runtime_dir = str(cfg["runtime_dir"])
+        self.active_backend: str | None = None
+        self.applied_dns: list[str] = []
+        self.applied_ip4: str | None = None
+        self.dns_file = os.path.join(self.runtime_dir, "dns")
+        self.resolv_backup_written = False
+
+    def _run(self, cmd: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(cmd, capture_output=True, text=True, check=check)
+
+    def _nm_running(self) -> bool:
+        try:
+            res = self._run(["nmcli", "-t", "-f", "RUNNING", "general"], check=False)
+            return res.returncode == 0 and res.stdout.strip() == "running"
+        except FileNotFoundError:
+            return False
+
+    def _write_dns_state(self, dns: list[str]) -> None:
+        os.makedirs(self.runtime_dir, mode=0o755, exist_ok=True)
+        tmp = self.dns_file + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            for d in dns:
+                fh.write(d + "\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, self.dns_file)
+
+    def _clear_dns_state(self) -> None:
+        try:
+            os.unlink(self.dns_file)
+        except FileNotFoundError:
+            pass
+
+    def _nm_has_iface(self) -> bool:
+        try:
+            res = self._run(["nmcli", "-t", "-f", "DEVICE", "device", "status"], check=False)
+            if res.returncode != 0:
+                return False
+            return self.iface in {line.strip() for line in res.stdout.splitlines()}
+        except FileNotFoundError:
+            return False
+
+    def ensure_resolv_fallback(self, dns: list[str], resolv_path: str = "/etc/resolv.conf") -> bool:
+        if not dns or self.active_backend != "ip":
+            return False
+        if os.path.islink(resolv_path):
+            return False
+        existing = ""
+        try:
+            with open(resolv_path, "r", encoding="utf-8") as fh:
+                existing = fh.read()
+        except FileNotFoundError:
+            pass
+        if any(line.strip().startswith("nameserver ") for line in existing.splitlines()):
+            return False
+        tmp = resolv_path + ".p3s-modem.tmp"
+        lines = ["# Generated by p3s-modemd (fallback)\n"] + [f"nameserver {d}\n" for d in dns]
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.writelines(lines)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, resolv_path)
+        self.resolv_backup_written = True
+        log(f"resolv.conf fallback populated ({len(dns)} servers)")
+        return True
+
+    def clear_resolv_fallback(self, resolv_path: str = "/etc/resolv.conf") -> bool:
+        if os.path.islink(resolv_path) or not os.path.isfile(resolv_path):
+            return False
+        with open(resolv_path, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+        if not lines or lines[0].strip() != "# Generated by p3s-modemd (fallback)":
+            return False
+        tmp = resolv_path + ".p3s-modem.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write("# Generated by NetworkManager\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, resolv_path)
+        self.resolv_backup_written = False
+        return True
+
+    def apply(self, ip4: str, dns: list[str]) -> str:
+        ip4_v = validate_ipv4(ip4)
+        if not ip4_v:
+            raise ValueError("invalid IPv4 from CP")
+        dns_v = [d for d in (validate_ipv4(x) for x in dns) if d]
+        self._write_dns_state(dns_v)
+
+        if self.backend_pref == "nm" and self._nm_running():
+            ok = self._apply_nm(ip4_v, dns_v)
+            if ok:
+                self.active_backend = "nm"
+                self.applied_ip4 = ip4_v
+                self.applied_dns = dns_v
+                log(f"net configured via NetworkManager ({self.iface}, metric={self.metric}, dns_count={len(dns_v)})")
+                return "nm"
+            raise RuntimeError("NetworkManager configuration failed")
+        if self.backend_pref == "auto" and self._nm_running() and self._nm_has_iface():
+            ok = self._apply_nm(ip4_v, dns_v)
+            if ok:
+                self.active_backend = "nm"
+                self.applied_ip4 = ip4_v
+                self.applied_dns = dns_v
+                log(f"net configured via NetworkManager ({self.iface}, metric={self.metric}, dns_count={len(dns_v)})")
+                return "nm"
+            log("NetworkManager backend failed; falling back to plain ip route")
+
+        self._apply_ip(ip4_v, dns_v)
+        self.active_backend = "ip"
+        self.applied_ip4 = ip4_v
+        self.applied_dns = dns_v
+        self.ensure_resolv_fallback(dns_v)
+        log(f"net configured via ip route ({self.iface}, metric={self.metric}, dns_count={len(dns_v)})")
+        return "ip"
+
+    def _apply_nm(self, ip4: str, dns: list[str]) -> bool:
+        # Ensure link exists and is up before handing to NM.
+        self._run(["ip", "link", "set", self.iface, "up"], check=False)
+        cmds = build_nm_commands(self.conn, self.iface, ip4, dns, self.metric, self.dns_priority)
+        for i, cmd in enumerate(cmds):
+            res = self._run(cmd, check=False)
+            if res.returncode != 0 and i >= 2:
+                err = (res.stderr or res.stdout).strip().replace("\n", " ")
+                log(f"nmcli failed: {cmd[:4]} rc={res.returncode} err={err[:160]}")
+                self._run(["nmcli", "connection", "delete", self.conn], check=False)
+                return False
+        # Ensure DNS host routes are present even if NM ignores 0.0.0.0 next-hop on rawip.
+        for d in dns:
+            self._run(["ip", "route", "replace", f"{d}/32", "dev", self.iface, "src", ip4], check=False)
+        return True
+
+    def _apply_ip(self, ip4: str, dns: list[str]) -> None:
+        self._run(["nmcli", "device", "set", self.iface, "managed", "no"], check=False)
+        for cmd in build_ip_commands(self.iface, ip4, dns, self.metric):
+            self._run(cmd, check=True)
+
+    def teardown(self) -> None:
+        self._clear_dns_state()
+        if self.active_backend == "ip":
+            self.clear_resolv_fallback()
+        if self.active_backend == "nm":
+            self._run(["nmcli", "connection", "down", self.conn], check=False)
+            self._run(["nmcli", "connection", "delete", self.conn], check=False)
+        if self.iface and os.path.exists(f"/sys/class/net/{self.iface}"):
+            self._run(["ip", "route", "del", "default", "dev", self.iface], check=False)
+            for d in self.applied_dns:
+                self._run(["ip", "route", "del", f"{d}/32", "dev", self.iface], check=False)
+            self._run(["ip", "addr", "flush", "dev", self.iface], check=False)
+            self._run(["ip", "link", "set", self.iface, "down"], check=False)
+        self.active_backend = None
+        self.applied_ip4 = None
+        self.applied_dns = []
+
+
+class ModemDaemon:
+    def __init__(self, cfg: dict[str, object], no_net: bool = False, verbose: bool = False) -> None:
+        self.cfg = cfg
+        self.no_net = no_net
+        self.verbose = verbose
+        self.modem_sys = str(cfg["modem_sys"])
+        self.runtime_dir = str(cfg["runtime_dir"])
+        self.status_file = os.path.join(self.runtime_dir, "status.json")
+        self.nv_run = os.path.join(self.runtime_dir, "nv_run.bin")
+        self.stop_requested = False
+        self.net = NetConfigurator(cfg)
+        self.rfs_fd: int | None = None
+        self.ipc_fds: dict[int, int] = {}
+        self.rfs: RfsResponder | None = None
+        self.ipc_deframers = {0: SipcDeframer(8192), 1: SipcDeframer(8192)}
+        self.seqs = {0: 0, 1: 0}
+        self.sim_ch: int | None = None
+        self.serving: dict[str, object] = {}
+        self.ip_cfg: dict[str, object] | None = None
+        self.call_state: int | None = None
+        self.qci: int | None = None
+        self.state = "init"
+        self.base_reset_req: int | None = None
+        self.active_mode: str | None = None
+        self.last_status_write = 0.0
+        self.net_configured = False
+        self.reactivate_attempts = 0
+        self.next_reactivate = 0.0
+
+    def request_stop(self, signum: int, _frame: object) -> None:
+        log(f"received signal {signum}, shutting down")
+        self.stop_requested = True
+
+    def write_status(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self.last_status_write < 10.0:
+            return
+        self.last_status_write = now
+        os.makedirs(self.runtime_dir, mode=0o755, exist_ok=True)
+        payload = {
+            "updated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "state": self.state,
+            "mode": self.active_mode or self.cfg["mode"],
+            "apn": self.cfg["apn"],
+            "sim_ch": self.sim_ch,
+            "rat": self.serving.get("rat"),
+            "reg": self.serving.get("reg"),
+            "plmn": self.serving.get("plmn"),
+            "has_ipv4": bool(self.ip_cfg and self.ip_cfg.get("ip4")),
+            "dns_count": len(self.ip_cfg["dns"]) if self.ip_cfg else 0,
+            "call_state": self.call_state,
+            "qci": self.qci,
+            "net_backend": self.net.active_backend,
+            "rfs_counts": {hex(k): v for k, v in self.rfs.counts.items()} if self.rfs else {},
+            "rfs_resyncs": self.rfs.total_resyncs() if self.rfs else 0,
+        }
+        tmp = self.status_file + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, self.status_file)
+
+    def _sys(self, name: str) -> str:
+        return os.path.join(self.modem_sys, name)
+
+    def _read_modem_kv(self) -> dict[str, str]:
+        return parse_status_kv(read_text(self._sys("status")))
+
+    def _prepare_nv_and_fll(self) -> tuple[dict[str, dict[str, int]], bytes, str, bytes]:
+        radio_dev = str(self.cfg["radio_dev"])
+        efs_dev = str(self.cfg["efs_dev"])
+        toc = read_toc(radio_dev)
+        nv_orig = read_efs_ro(efs_dev, "nv_data.bin")
+        fll_data = read_efs_ro(efs_dev, "root/FLL.bin")
+        nv_md5 = salted_md5(nv_orig)
+
+        os.makedirs(self.runtime_dir, mode=0o755, exist_ok=True)
+        fd = os.open(self.nv_run, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as nf:
+            nf.write(nv_orig)
+        with open(self.nv_run + ".md5", "w", encoding="utf-8") as mf:
+            mf.write(nv_md5)
+        os.chmod(self.nv_run + ".md5", 0o600)
+        return toc, nv_orig, nv_md5, fll_data
+
+    def boot_cp(self) -> None:
+        self.state = "booting_cp"
+        self.write_status(force=True)
+        toc, nv_orig, nv_md5, fll_data = self._prepare_nv_and_fll()
+
+        write_text(self._sys("cp_power"), "0")
+        time.sleep(1.0)
+        write_text(self._sys("ds_det"), str(self.cfg["ds_det"]))
+        write_text(self._sys("sys_rev"), str(self.cfg["sys_rev"]))
+        write_text(self._sys("ext_backtrace"), "0")
+        write_text(self._sys("cp_power"), "3")
+        time.sleep(0.5)
+
+        try:
+            write_text(self._sys("cp_smc_auth"), "re_init")
+        except OSError as exc:
+            if exc.errno != errno.EIO:
+                raise
+        write_text(self._sys("cp_smc_auth"), "ext_baaw 800000 1000000")
+        load_fw_with_nv(str(self.cfg["radio_dev"]), toc, nv_orig, nv_md5)
+
+        toc_off = toc["TOC"]["mem_off"] - CP_MEM_BASE
+        write_text(self._sys("cp_smc_auth"), f"manual {toc_off:x} {toc['TOC']['size']:x}")
+        vss_off = toc["VSS"]["mem_off"] - CP_MEM_BASE
+        write_text(self._sys("cp_smc_auth"), f"vss {vss_off:x} {toc['VSS']['size']:x} 800000")
+        write_text(
+            self._sys("cp_smc_auth"),
+            f"normal {toc['BOOT']['size']:x} {toc['MAIN']['size']:x}",
+        )
+
+        if read_text(self._sys("sbd_enable")) != "1":
+            write_text(self._sys("sbd_enable"), "1")
+            dl = time.monotonic() + 5.0
+            while time.monotonic() < dl:
+                if (
+                    os.path.exists(DEV_RFS)
+                    and os.path.exists(DEV_IPC[0])
+                    and os.path.exists(DEV_IPC[1])
+                ):
+                    break
+                time.sleep(0.05)
+
+        self.rfs = RfsResponder(self.nv_run, fll_data, toc["NV"]["size"])
+        self.rfs_fd = os.open(DEV_RFS, os.O_RDWR | os.O_NONBLOCK)
+        stale = 0
+        while True:
+            try:
+                chunk = os.read(self.rfs_fd, 4096)
+            except BlockingIOError:
+                break
+            if not chunk:
+                break
+            stale += 1
+        if stale:
+            log(f"drained {stale} stale RFS packets")
+
+        write_text(self._sys("cp_power"), "1")
+        umts_boot0_handshake()
+        log("cp_power=1 + umts_boot0 handshake OK")
+
+        dl = time.monotonic() + float(self.cfg["boot_wait"])
+        while not self.stop_requested and time.monotonic() < dl:
+            self.pump(0.1)
+            kv = self._read_modem_kv()
+            if kv.get("phone_start") == "1":
+                self.base_reset_req = int(kv.get("reset_req", "0"))
+                log(f"CP booted (phone_start=1 reset_req={self.base_reset_req})")
+                break
+        else:
+            raise TimeoutError("CP phone_start=1 timeout")
+
+        for idx, path in DEV_IPC.items():
+            self.ipc_fds[idx] = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+
+    def _write_all(self, fd: int, data: bytes) -> None:
+        view = memoryview(data)
+        sent = 0
+        while sent < len(view):
+            try:
+                n = os.write(fd, view[sent:])
+            except BlockingIOError:
+                time.sleep(0.005)
+                continue
+            if n <= 0:
+                raise RuntimeError("short write on modem device")
+            sent += n
+
+    def _handle_rfs_readable(self) -> None:
+        assert self.rfs_fd is not None and self.rfs is not None
+        while True:
+            try:
+                pkt = os.read(self.rfs_fd, 4096)
+            except BlockingIOError:
+                break
+            if not pkt:
+                break
+            for reply in self.rfs.feed(pkt):
+                self._write_all(self.rfs_fd, reply)
+
+    def _handle_ipc_frame(self, idx: int, frame: bytes) -> None:
+        if len(frame) < 11:
+            return
+        _fmt_len, _seq, _aseq, mc, sc, tp = struct.unpack("<HBBBBB", frame[4:11])
+        pay = frame[11:]
+        if self.verbose:
+            log(f"RX ipc{idx} mc={mc:#04x} sc={sc:#04x} tp={tp:#04x} len={len(pay)}")
+
+        if (mc, sc) == (0x05, 0x01):
+            if pay == b"\x83\x00":
+                if self.sim_ch is None:
+                    self.sim_ch = idx
+                    log(f"SIM INIT_DONE on umts_ipc{idx}")
+            else:
+                log(f"ipc{idx} SIM_STATUS raw_len={len(pay)} head={pay[:4].hex()}")
+            return
+
+        if idx != self.sim_ch and self.sim_ch is not None:
+            return
+
+        if (mc, sc) == (0x08, 0x03):
+            sv = parse_serving(pay)
+            prev = (self.serving.get("reg"), self.serving.get("rat"), self.serving.get("plmn"))
+            self.serving = sv
+            cur = (sv.get("reg"), sv.get("rat"), sv.get("plmn"))
+            if cur != prev:
+                log(f"SERVING reg={sv['reg']} rat={sv['rat']} plmn={sv['plmn']}")
+            return
+
+        if (mc, sc) == (0x0D, 0x09):
+            cfg = parse_ip_cfg(pay)
+            if cfg:
+                self.ip_cfg = cfg
+                log(
+                    f"IP_CFG cid={cfg['cid']} field={cfg['field']:#06x} "
+                    f"has_v4={bool(cfg['ip4'])} dns_count={len(cfg['dns'])}"
+                )
+            return
+
+        if (mc, sc) == (0x0D, 0x10) and len(pay) >= 2:
+            cid = pay[0]
+            state = pay[1]
+            qci = pay[9] if len(pay) >= 10 else None
+            if cid == int(self.cfg["cid"]):
+                prev_state = self.call_state
+                self.call_state = state
+                self.qci = qci
+                if state != prev_state or qci is not None:
+                    log(f"CALL_STATUS cid={cid} state={state} qci={qci}")
+            return
+
+        if mc == 0x01 and sc == 0x02 and len(pay) >= 4:
+            if self.verbose or pay[0] == 0x0D:
+                log(f"GEN_RESP for {pay[0]:#04x},{pay[1]:#04x} status={pay[2]:#04x}{pay[3]:#04x}")
+
+    def _handle_ipc_readable(self, idx: int) -> None:
+        fd = self.ipc_fds[idx]
+        deframer = self.ipc_deframers[idx]
+        while True:
+            try:
+                data = os.read(fd, 8192)
+            except BlockingIOError:
+                break
+            if not data:
+                break
+            for frame in deframer.feed(data):
+                self._handle_ipc_frame(idx, frame)
+
+    def pump(self, wait_s: float) -> None:
+        deadline = time.monotonic() + wait_s
+        while not self.stop_requested:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            fds: list[int] = []
+            fd_map: dict[int, tuple[str, int]] = {}
+            if self.rfs_fd is not None:
+                fds.append(self.rfs_fd)
+                fd_map[self.rfs_fd] = ("rfs", 0)
+            for idx, fd in self.ipc_fds.items():
+                fds.append(fd)
+                fd_map[fd] = ("ipc", idx)
+            if not fds:
+                time.sleep(min(0.1, rem))
+                continue
+            rl, _, _ = select.select(fds, [], [], min(0.25, rem))
+            for fd in rl:
+                kind, idx = fd_map[fd]
+                if kind == "rfs":
+                    self._handle_rfs_readable()
+                else:
+                    self._handle_ipc_readable(idx)
+
+    def tx_ipc(self, mc: int, sc: int, tp: int, payload: bytes = b"", wait_s: float = 1.0) -> None:
+        assert self.sim_ch is not None
+        idx = self.sim_ch
+        self.seqs[idx] = (self.seqs[idx] + 1) & 0xFF
+        frame = fmt_frame(idx, mc, sc, tp, self.seqs[idx], payload)
+        self._write_all(self.ipc_fds[idx], frame)
+        self.pump(wait_s)
+
+    def _is_registered(self, require_lte: bool = False) -> bool:
+        reg = self.serving.get("reg")
+        rat = self.serving.get("rat")
+        if reg not in REG_OK:
+            return False
+        if require_lte and rat != RAT_LTE:
+            return False
+        return True
+
+    def _activate_pdp(self, settle_s: float) -> bool:
+        cid = int(self.cfg["cid"])
+        apn_b = str(self.cfg["apn"]).encode("ascii")
+        self.ip_cfg = None
+        self.tx_ipc(0x0D, 0x01, 3, define_pdp_payload(cid, 2, apn_b), 1.5)
+        if settle_s > 0:
+            self.pump(settle_s)
+        if self.stop_requested:
+            return False
+        self.tx_ipc(0x0D, 0x04, 3, set_pdp_activate_payload(cid, 1), 1.0)
+        dl = time.monotonic() + float(self.cfg["ip_wait"])
+        while not self.stop_requested and time.monotonic() < dl:
+            if self.ip_cfg and self.ip_cfg.get("ip4"):
+                return True
+            self.pump(0.5)
+        return bool(self.ip_cfg and self.ip_cfg.get("ip4"))
+
+    def _try_lte(self) -> bool:
+        self.active_mode = "lte"
+        self.state = "attaching_lte"
+        self.write_status(force=True)
+        apn_b = str(self.cfg["apn"]).encode("ascii")
+        self.tx_ipc(0x0D, 0x14, 3, lte_attach_payload(apn_b, 2, 1), 1.0)
+        dl = time.monotonic() + float(self.cfg["lte_wait"])
+        while not self.stop_requested and time.monotonic() < dl:
+            if self._is_registered(require_lte=True):
+                break
+            self.pump(0.5)
+        if not self._is_registered(require_lte=True):
+            log(f"LTE attach did not register within {self.cfg['lte_wait']}s")
+            return False
+        return self._activate_pdp(settle_s=0.0)
+
+    def _try_gsm(self) -> bool:
+        self.active_mode = "gsm"
+        self.state = "attaching_gsm"
+        self.write_status(force=True)
+        dl = time.monotonic() + float(self.cfg["reg_wait"])
+        while not self.stop_requested and time.monotonic() < dl:
+            if self._is_registered(require_lte=False):
+                break
+            self.pump(0.5)
+        if not self._is_registered(require_lte=False):
+            log(f"GSM/UMTS did not register within {self.cfg['reg_wait']}s")
+            return False
+        self.tx_ipc(0x0D, 0x03, 3, b"\x01\x00\x00", 1.5)
+        return self._activate_pdp(settle_s=8.0)
+
+    def _apply_network(self) -> None:
+        assert self.ip_cfg and self.ip_cfg.get("ip4")
+        if self.no_net:
+            log("no-net mode: skipping rmnet0 configuration")
+            self.net_configured = True
+            return
+        self.net.apply(str(self.ip_cfg["ip4"]), list(self.ip_cfg["dns"]))
+        self.net_configured = True
+
+    def _check_cp_health(self) -> bool:
+        kv = self._read_modem_kv()
+        if kv.get("phone_start") != "1":
+            log("CP health failed: phone_start != 1")
+            return False
+        cur_reset = int(kv.get("reset_req", "0"))
+        if self.base_reset_req is not None and cur_reset != self.base_reset_req:
+            log(f"CP health failed: reset_req {self.base_reset_req} -> {cur_reset}")
+            return False
+        return True
+
+    def run(self) -> int:
+        signal.signal(signal.SIGTERM, self.request_stop)
+        signal.signal(signal.SIGINT, self.request_stop)
+
+        try:
+            self.boot_cp()
+            if self.stop_requested:
+                return 0
+
+            self.state = "waiting_sim"
+            self.write_status(force=True)
+            dl = time.monotonic() + float(self.cfg["sim_wait"])
+            while not self.stop_requested and time.monotonic() < dl and self.sim_ch is None:
+                self.pump(0.5)
+            if self.stop_requested:
+                return 0
+            if self.sim_ch is None:
+                raise TimeoutError("SIM INIT_DONE timeout")
+
+            mode = str(self.cfg["mode"])
+            connected = False
+            if mode in ("auto", "lte"):
+                connected = self._try_lte()
+            if not connected and not self.stop_requested and mode in ("auto", "gsm"):
+                if mode == "auto":
+                    log("falling back to GSM/UMTS registration")
+                connected = self._try_gsm()
+            if self.stop_requested:
+                return 0
+            if not connected:
+                raise RuntimeError("failed to register and obtain IP_CFG")
+
+            self._apply_network()
+            self.state = "connected"
+            self.write_status(force=True)
+
+            last_health = time.monotonic()
+            last_ip_seen = self.ip_cfg.get("ip4") if self.ip_cfg else None
+            while not self.stop_requested:
+                self.pump(1.0)
+                if self.stop_requested:
+                    break
+                now = time.monotonic()
+
+                # Apply updated IP configuration if the CP renews it.
+                cur_ip = self.ip_cfg.get("ip4") if self.ip_cfg else None
+                if cur_ip and cur_ip != last_ip_seen:
+                    log("IP_CFG updated; reapplying network configuration")
+                    self._apply_network()
+                    last_ip_seen = cur_ip
+                    self.state = "connected"
+                    self.reactivate_attempts = 0
+                    self.write_status(force=True)
+
+                # Monitor DNS fallback if NetworkManager rewrote resolv.conf.
+                if not self.no_net and self.ip_cfg and self.net.active_backend == "ip":
+                    self.net.ensure_resolv_fallback(list(self.ip_cfg["dns"]))
+
+                # Re-activate PDP if the CP drops the call while still registered.
+                if self.call_state == 0 and self.net_configured:
+                    if now >= self.next_reactivate:
+                        self.reactivate_attempts += 1
+                        if self.reactivate_attempts > MAX_REACTIVATE_RETRIES:
+                            raise RuntimeError("PDP stayed down after max reactivation retries")
+                        backoff = 5.0 * (2 ** (self.reactivate_attempts - 1))
+                        log(f"CALL_STATUS=0; reactivation attempt {self.reactivate_attempts}/{MAX_REACTIVATE_RETRIES}")
+                        self.state = "reconnecting"
+                        self.write_status(force=True)
+                        if self._is_registered(require_lte=False) and self._activate_pdp(settle_s=2.0):
+                            self._apply_network()
+                            last_ip_seen = self.ip_cfg.get("ip4") if self.ip_cfg else None
+                            self.state = "connected"
+                            self.reactivate_attempts = 0
+                            self.write_status(force=True)
+                        else:
+                            self.next_reactivate = time.monotonic() + backoff
+
+                if now - last_health >= 10.0:
+                    last_health = now
+                    if not self._check_cp_health():
+                        return 1
+                    self.write_status()
+
+            return 0
+        except Exception as exc:
+            log(f"error: {exc}")
+            self.state = "error"
+            try:
+                self.write_status(force=True)
+            except Exception:
+                pass
+            return 1
+        finally:
+            self.cleanup()
+
+    def cleanup(self) -> None:
+        if not self.no_net:
+            try:
+                self.net.teardown()
+            except Exception as exc:
+                log(f"net teardown error: {exc}")
+        for idx, fd in list(self.ipc_fds.items()):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            self.ipc_fds.pop(idx, None)
+        if self.rfs_fd is not None:
+            try:
+                os.close(self.rfs_fd)
+            except OSError:
+                pass
+            self.rfs_fd = None
+        try:
+            if os.path.exists(self._sys("cp_power")):
+                write_text(self._sys("cp_power"), "0")
+        except Exception as exc:
+            log(f"cp_power=0 teardown error: {exc}")
+        if self.state != "error":
+            self.state = "stopped"
+        try:
+            self.write_status(force=True)
+        except Exception:
+            pass
+        log("shutdown complete")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Persistent p3s s5123ap RFS/SIPC/rmnet daemon")
+    ap.add_argument("--config", default=DEFAULT_CONFIG, help="Optional env config file")
+    ap.add_argument("--no-net", action="store_true", help="Do not configure rmnet0/routes/DNS")
+    ap.add_argument("--verbose", action="store_true", help="Log individual SIPC frames")
+    args = ap.parse_args()
+
+    cfg = load_config(args.config)
+    daemon = ModemDaemon(cfg, no_net=args.no_net, verbose=args.verbose)
+    return daemon.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

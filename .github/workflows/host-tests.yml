@@ -93,6 +93,7 @@ jobs:
             test-light-calib-audit.sh
             test-make-guard.sh
             test-modem-audit.sh
+            test-modemd.sh
             test-omnipha-accept.sh
             test-oot-module-build.sh
             test-p3s-omnipha-sync.sh
