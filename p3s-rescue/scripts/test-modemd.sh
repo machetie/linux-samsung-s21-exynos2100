@@ -212,6 +212,66 @@ check(
     and "if self.modem_exposed else {}" in open(daemon_path).read(),
 )
 
+# 8b. MM1 disabled-state clearing and bearer ip-type handling
+class FakeMM:
+    def __init__(self):
+        self.active = True
+        self.props = {}
+        self.modem_state = 0
+        self.calls = []
+    def update_props(self, path, iface, updates):
+        self.props.setdefault((path, iface), {}).update(updates)
+    def set_modem_state(self, state, reason=0):
+        self.modem_state = state
+    def finish_call(self, inv, sig=None, val=None, error=None):
+        self.calls.append((sig, val, error))
+
+fake_cfg = mod.load_config("/nonexistent-p3s-modem.env")
+dm = mod.ModemDaemon(fake_cfg, no_net=True, enable_mm_dbus=False)
+dm.mm = FakeMM()
+dm.sim_ch = 1
+dm.serving = {"reg": 2, "rat": 33, "plmn": "26203"}
+dm.operator_name = "TestNet"
+dm.rssi_info = {"rsrp_dbm": -100, "rssi_dbm": -100, "pct": 56}
+dm.user_disabled = True
+dm._sync_mm_state()
+m_props = dm.mm.props[(mod.MM_MODEM_PATH, "org.freedesktop.ModemManager1.Modem")]
+g_props = dm.mm.props[(mod.MM_MODEM_PATH, "org.freedesktop.ModemManager1.Modem.Modem3gpp")]
+s_props = dm.mm.props[(mod.MM_MODEM_PATH, "org.freedesktop.ModemManager1.Modem.Signal")]
+check(
+    "MM1 disabled clears ACT, signal, reg, operator",
+    m_props["AccessTechnologies"] == ("u", mod.MM_ACT_UNKNOWN)
+    and m_props["SignalQuality"] == ("(ub)", (0, False))
+    and g_props["RegistrationState"] == ("u", mod.MM_REG_IDLE)
+    and g_props["OperatorCode"] == ("s", "")
+    and g_props["OperatorName"] == ("s", "")
+    and s_props["Lte"] == ("a{sv}", {})
+    and dm.mm.modem_state == mod.MM_STATE_DISABLED,
+    f"m={m_props} g={g_props} s={s_props} st={dm.mm.modem_state}",
+)
+dm.user_disabled = False
+dm._sync_mm_state()
+m_props = dm.mm.props[(mod.MM_MODEM_PATH, "org.freedesktop.ModemManager1.Modem")]
+g_props = dm.mm.props[(mod.MM_MODEM_PATH, "org.freedesktop.ModemManager1.Modem.Modem3gpp")]
+s_props = dm.mm.props[(mod.MM_MODEM_PATH, "org.freedesktop.ModemManager1.Modem.Signal")]
+check(
+    "MM1 re-enabled restores ACT, signal, reg, operator",
+    m_props["AccessTechnologies"] == ("u", mod.MM_ACT_LTE)
+    and m_props["SignalQuality"] == ("(ub)", (56, True))
+    and g_props["RegistrationState"] == ("u", mod.MM_REG_HOME)
+    and g_props["OperatorCode"] == ("s", "26203")
+    and g_props["OperatorName"] == ("s", "TestNet")
+    and s_props["Lte"][1].get("rsrp") == ("d", -100.0)
+    and dm.mm.modem_state == mod.MM_STATE_REGISTERED,
+    f"m={m_props} g={g_props} s={s_props} st={dm.mm.modem_state}",
+)
+dm._handle_mm_cmd("create_bearer", {"properties": {"apn": "web.example", "ip-type": mod.MM_IP_FAMILY_IPV6}}, object())
+check(
+    "MM1 create_bearer honors apn and ip-type",
+    dm.bearer_apn == "web.example" and dm.bearer_ip_type == mod.MM_IP_FAMILY_IPV6 and dm.bearer_created,
+    f"apn={dm.bearer_apn} ip_type={dm.bearer_ip_type}",
+)
+
 # 9. systemd unit sanity
 unit_text = open(unit_path).read()
 check(

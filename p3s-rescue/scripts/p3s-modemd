@@ -1949,14 +1949,21 @@ class ModemDaemon:
         op_name = self.operator_name or plmn
         rat = self.serving.get("rat")
         reg = self.serving.get("reg")
-        pct = compute_signal_pct(self.rssi_info, self.icon_info)
-        has_sig = bool("pct" in self.rssi_info or "bars" in self.icon_info)
-        act = rat_to_mm_access_tech(int(rat) if isinstance(rat, int) else None, self.edge_flag)
-        mm_reg = reg_to_mm_3gpp_reg(int(reg) if isinstance(reg, int) else None)
         if self.user_disabled:
+            pct = 0
+            has_sig = False
+            act = MM_ACT_UNKNOWN
             mm_reg = MM_REG_IDLE
+            mm_op_code = ""
+            mm_op_name = ""
             ps_state = MM_PS_DETACHED
         else:
+            pct = compute_signal_pct(self.rssi_info, self.icon_info)
+            has_sig = bool("pct" in self.rssi_info or "bars" in self.icon_info)
+            act = rat_to_mm_access_tech(int(rat) if isinstance(rat, int) else None, self.edge_flag)
+            mm_reg = reg_to_mm_3gpp_reg(int(reg) if isinstance(reg, int) else None)
+            mm_op_code = plmn
+            mm_op_name = op_name
             ps_state = MM_PS_ATTACHED if self._is_registered(require_lte=False) else MM_PS_DETACHED
 
         sim_path = MM_SIM_PATH if self.sim_ch is not None else "/"
@@ -1989,8 +1996,8 @@ class ModemDaemon:
             "org.freedesktop.ModemManager1.Modem.Modem3gpp",
             {
                 "RegistrationState": ("u", mm_reg),
-                "OperatorCode": ("s", plmn),
-                "OperatorName": ("s", op_name),
+                "OperatorCode": ("s", mm_op_code),
+                "OperatorName": ("s", mm_op_name),
                 "PacketServiceState": ("u", ps_state),
                 "InitialEpsBearerSettings": ("a{sv}", {"apn": ("s", self.bearer_apn)}),
             },
@@ -1999,16 +2006,17 @@ class ModemDaemon:
         lte_sig: dict[str, tuple[str, object]] = {}
         gsm_sig: dict[str, tuple[str, object]] = {}
         umts_sig: dict[str, tuple[str, object]] = {}
-        if rat == RAT_LTE:
-            if "rssi_dbm" in self.rssi_info:
-                lte_sig["rssi"] = ("d", float(self.rssi_info["rssi_dbm"]))
-            if "rsrp_dbm" in self.rssi_info:
-                lte_sig["rsrp"] = ("d", float(self.rssi_info["rsrp_dbm"]))
-        elif rat in (4, 5, 6, 7, 8, 9, 10):
-            if "rssi_dbm" in self.rssi_info:
-                umts_sig["rssi"] = ("d", float(self.rssi_info["rssi_dbm"]))
-        elif "rssi_dbm" in self.rssi_info:
-            gsm_sig["rssi"] = ("d", float(self.rssi_info["rssi_dbm"]))
+        if not self.user_disabled:
+            if rat == RAT_LTE:
+                if "rssi_dbm" in self.rssi_info:
+                    lte_sig["rssi"] = ("d", float(self.rssi_info["rssi_dbm"]))
+                if "rsrp_dbm" in self.rssi_info:
+                    lte_sig["rsrp"] = ("d", float(self.rssi_info["rsrp_dbm"]))
+            elif rat in (4, 5, 6, 7, 8, 9, 10):
+                if "rssi_dbm" in self.rssi_info:
+                    umts_sig["rssi"] = ("d", float(self.rssi_info["rssi_dbm"]))
+            elif "rssi_dbm" in self.rssi_info:
+                gsm_sig["rssi"] = ("d", float(self.rssi_info["rssi_dbm"]))
         self.mm.update_props(
             MM_MODEM_PATH,
             "org.freedesktop.ModemManager1.Modem.Signal",
@@ -2461,6 +2469,10 @@ class ModemDaemon:
                 bprops = dict(args.get("properties") or {})
                 if bprops.get("apn"):
                     self.bearer_apn = validate_apn(str(bprops["apn"]))
+                if "ip-type" in bprops:
+                    raw_it = int(bprops["ip-type"])
+                    if raw_it in (MM_IP_FAMILY_IPV4, MM_IP_FAMILY_IPV6, MM_IP_FAMILY_IPV4V6):
+                        self.bearer_ip_type = raw_it
                 self.bearer_created = True
                 self._sync_mm_state()
                 self.mm.finish_call(inv, "(o)", (MM_BEARER_PATH,))
@@ -2561,6 +2573,7 @@ class ModemDaemon:
                     and self.ip_cfg
                     and (self.ip_cfg.get("ip4") or self.ip_cfg.get("ip6"))
                     and (req_apn is None or req_apn == self.bearer_apn)
+                    and (req_ip_type is None or req_ip_type == self.bearer_ip_type)
                 ):
                     self._sync_mm_state(MM_STATE_CONNECTED, MM_REASON_USER_REQUESTED)
                     self.mm.finish_call(inv, "(o)", (MM_BEARER_PATH,)) if inv.get_interface_name().endswith(".Simple") else self.mm.finish_call(inv)
