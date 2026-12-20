@@ -41,6 +41,16 @@ if grep -q 'libgstreamer1.0-0' "${RESCUE_DIR}/scripts/build-rootfs.sh" \
 else
     bad "build-rootfs.sh missing libgstreamer1.0-0 or libgstreamer-plugins-base1.0-0"
 fi
+if grep -q 'modemmanager' "${RESCUE_DIR}/scripts/build-rootfs.sh" \
+   && grep -q 'python3-gi' "${RESCUE_DIR}/scripts/build-rootfs.sh" \
+   && grep -q 'gir1.2-glib-2.0' "${RESCUE_DIR}/scripts/build-rootfs.sh" \
+   && grep -q 'p3s-modemd' "${RESCUE_DIR}/scripts/build-rootfs.sh" \
+   && grep -q 'p3s-modem.service' "${RESCUE_DIR}/scripts/build-rootfs.sh" \
+   && grep -q 'dbus-org.freedesktop.ModemManager1.service' "${RESCUE_DIR}/scripts/build-rootfs.sh"; then
+    ok "build-rootfs.sh provisions modemmanager/python3-gi/gir1.2-glib-2.0, p3s-modemd, and p3s-modem.service MM1 alias (#256)"
+else
+    bad "build-rootfs.sh missing cellular packages or p3s-modemd/p3s-modem.service provisioning (#256)"
+fi
 if ! grep -q 'scaling=@as \[\]' "${RESCUE_DIR}/scripts/build-rootfs.sh" \
    && grep -q 'rm -f "${MNT}/etc/dconf/db/local.d/01-osk-size"' "${RESCUE_DIR}/scripts/build-rootfs.sh" \
    && grep -q 'rm -f "${MNT}/usr/share/glib-2.0/schemas/99_p3s_osk_scaling.gschema.override"' "${RESCUE_DIR}/scripts/build-rootfs.sh"; then
@@ -530,6 +540,27 @@ if [ -r "${GPU_UNIT}" ] \
     ok "p3s-gpu-init.service enabled before greetd.service with p3s-gpu-init --target 4 (#147, #157)"
 else
     bad "p3s-gpu-init.service missing, not linked in multi-user.target.wants, or misconfigured"
+fi
+MODEM_UNIT="${MNT}/etc/systemd/system/p3s-modem.service"
+MODEM_WANT="${MNT}/etc/systemd/system/multi-user.target.wants/p3s-modem.service"
+MODEM_WANT_TARGET=$(readlink "${MODEM_WANT}" 2>/dev/null || true)
+MODEM_ALIAS="${MNT}/etc/systemd/system/dbus-org.freedesktop.ModemManager1.service"
+MODEM_ALIAS_TARGET=$(readlink "${MODEM_ALIAS}" 2>/dev/null || true)
+if [ -x "${MNT}/usr/local/sbin/p3s-modemd" ] \
+   && [ -x "${MNT}/usr/bin/mmcli" ] \
+   && [ -f "${MNT}/usr/lib/python3/dist-packages/gi/__init__.py" ] \
+   && [ -r "${MODEM_UNIT}" ] \
+   && [ "$(sudo -n stat -c %a "${MODEM_UNIT}" 2>/dev/null)" = "644" ] \
+   && sudo -n cmp -s "${RESCUE_DIR}/scripts/p3s-modemd" "${MNT}/usr/local/sbin/p3s-modemd" \
+   && sudo -n cmp -s "${RESCUE_DIR}/systemd/p3s-modem.service" "${MODEM_UNIT}" \
+   && [ -L "${MODEM_WANT}" ] \
+   && { [ "${MODEM_WANT_TARGET}" = "/etc/systemd/system/p3s-modem.service" ] || [ "${MODEM_WANT_TARGET}" = "../p3s-modem.service" ]; } \
+   && [ -L "${MODEM_ALIAS}" ] \
+   && { [ "${MODEM_ALIAS_TARGET}" = "/etc/systemd/system/p3s-modem.service" ] || [ "${MODEM_ALIAS_TARGET}" = "p3s-modem.service" ]; } \
+   && [ ! -e "${MNT}/etc/systemd/system/multi-user.target.wants/ModemManager.service" ]; then
+    ok "p3s-modemd, p3s-modem.service (0644), MM1 D-Bus alias, mmcli, and python3-gi installed with stock ModemManager disabled (#256)"
+else
+    bad "p3s-modemd, p3s-modem.service, MM1 D-Bus alias, mmcli, or python3-gi missing/misconfigured (#256)"
 fi
 if [ -f "${MNT}/opt/mesa-g78/lib/aarch64-linux-gnu/libgallium-25.0.7.so" ]; then
     if strings "${MNT}/opt/mesa-g78/lib/aarch64-linux-gnu/libgallium-25.0.7.so" | grep -x 'Mali-G78' >/dev/null \

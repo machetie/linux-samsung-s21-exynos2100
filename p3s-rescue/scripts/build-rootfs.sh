@@ -140,8 +140,8 @@ else
         gnome-console nautilus epiphany-browser phosh-mobile-settings gnome-control-center gnome-text-editor gnome-calculator gnome-clocks
         # Mesa & GPU & Input
         libgl1-mesa-dri libegl-mesa0 libgles2 mesa-utils mesa-utils-bin glmark2-es2-wayland libinput-bin libinput-tools grim wlr-randr
-        # Networking & Wi-Fi & Bluetooth & Time
-        network-manager wpasupplicant iw wireless-regdb firmware-brcm80211 bluez rfkill systemd-timesyncd
+        # Networking, Cellular, Wi-Fi, Bluetooth & Time
+        network-manager modemmanager python3-gi gir1.2-glib-2.0 wpasupplicant iw wireless-regdb firmware-brcm80211 bluez rfkill systemd-timesyncd
         # Fonts
         fonts-dejavu-core fonts-lato
     )
@@ -1474,6 +1474,20 @@ WantedBy=multi-user.target
 EOF
 sudo -n chmod 0644 "${MNT}/etc/systemd/system/p3s-gpu-init.service"
 sudo -n ln -sf /etc/systemd/system/p3s-gpu-init.service "${MNT}/etc/systemd/system/multi-user.target.wants/p3s-gpu-init.service"
+
+# Provision persistent s5123ap cellular daemon and MM1 D-Bus bridge (#252, #253, #256).
+# Disable stock ModemManager.service so p3s-modem.service owns org.freedesktop.ModemManager1.
+sudo -n cp "${SCRIPT_DIR}/p3s-modemd" "${MNT}/usr/local/sbin/p3s-modemd"
+sudo -n chmod 0755 "${MNT}/usr/local/sbin/p3s-modemd"
+sudo -n chown 0:0 "${MNT}/usr/local/sbin/p3s-modemd"
+sudo -n cp "${RESCUE_DIR}/systemd/p3s-modem.service" "${MNT}/etc/systemd/system/p3s-modem.service"
+sudo -n chmod 0644 "${MNT}/etc/systemd/system/p3s-modem.service"
+sudo -n chown 0:0 "${MNT}/etc/systemd/system/p3s-modem.service"
+sudo -n chroot "${MNT}" systemctl disable ModemManager.service >> "${LOG}" 2>&1 || true
+sudo -n rm -f "${MNT}/etc/systemd/system/multi-user.target.wants/ModemManager.service"
+sudo -n rm -f "${MNT}/etc/systemd/system/dbus-org.freedesktop.ModemManager1.service"
+sudo -n ln -sf /etc/systemd/system/p3s-modem.service "${MNT}/etc/systemd/system/multi-user.target.wants/p3s-modem.service"
+sudo -n ln -sf /etc/systemd/system/p3s-modem.service "${MNT}/etc/systemd/system/dbus-org.freedesktop.ModemManager1.service"
 
 sudo -n mkdir -p "${MNT}/etc/NetworkManager/system-connections"
 sudo -n chmod 0755 "${MNT}/etc/NetworkManager/system-connections"

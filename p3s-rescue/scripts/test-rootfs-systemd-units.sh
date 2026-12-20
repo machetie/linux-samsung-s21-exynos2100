@@ -20,11 +20,14 @@ if [ ! -r "${TARGET}" ]; then
 fi
 
 check_script() {
-    python3 - "$1" <<'PYEOF'
+    python3 - "$1" "${TARGET}" <<'PYEOF'
+import os
 import re
 import sys
 
 path = sys.argv[1]
+orig_dir = os.path.dirname(os.path.abspath(sys.argv[2]))
+rescue_dir = os.path.dirname(orig_dir)
 with open(path, "r", encoding="utf-8") as fh:
     text = fh.read()
 
@@ -41,6 +44,14 @@ for m in write_pat.finditer(text):
     written[unit] = wb
 
 # Fallback if a unit were created via cp/cat instead of tee heredoc.
+for m in re.finditer(r'cp\s+"?(\$\{RESCUE_DIR\}/systemd/[A-Za-z0-9_.@-]+\.service)"?\s+"?\$\{MNT\}/etc/systemd/system/([A-Za-z0-9_.@-]+\.service)"?', text):
+    src_rel = m.group(1).replace("${RESCUE_DIR}", rescue_dir)
+    unit = m.group(2)
+    wb = []
+    if os.path.isfile(src_rel):
+        with open(src_rel, "r", encoding="utf-8") as ufh:
+            wb = re.findall(r'^WantedBy=([A-Za-z0-9_.@-]+)\s*$', ufh.read(), re.MULTILINE)
+    written.setdefault(unit, wb)
 for m in re.finditer(r'(?:cp\s+\S+|cat\s*>)\s+"?\$\{MNT\}/etc/systemd/system/([A-Za-z0-9_.@-]+\.service)"?', text):
     written.setdefault(m.group(1), [])
 
@@ -108,6 +119,7 @@ required_units = [
     "p3s-pcie-wlan.service",
     "p3s-regdb.service",
     "p3s-gpu-init.service",
+    "p3s-modem.service",
     "p3s-wake-log.service",
 ]
 

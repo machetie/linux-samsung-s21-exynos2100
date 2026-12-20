@@ -1878,8 +1878,12 @@ class ModemDaemon:
         self.last_signal_poll = 0.0
         self.last_scan_results: list[dict[str, object]] = []
         self.net_configured = False
+        self.last_ip_seen: tuple[object, object] = (None, None)
         self.reactivate_attempts = 0
         self.next_reactivate = 0.0
+
+    def _current_ip_pair(self) -> tuple[object, object]:
+        return (self.ip_cfg.get("ip4"), self.ip_cfg.get("ip6")) if self.ip_cfg else (None, None)
 
     def request_stop(self, signum: int, _frame: object) -> None:
         log(f"received signal {signum}, shutting down")
@@ -2483,6 +2487,7 @@ class ModemDaemon:
                     self._deactivate_pdp()
                     self.bearer_connected = False
                     self.net_configured = False
+                    self.last_ip_seen = (None, None)
                 self.bearer_created = False
                 self._sync_mm_state(reason=MM_REASON_USER_REQUESTED)
                 self.mm.finish_call(inv)
@@ -2495,6 +2500,7 @@ class ModemDaemon:
                         self._deactivate_pdp()
                         self.bearer_connected = False
                         self.net_configured = False
+                        self.last_ip_seen = (None, None)
                         if not self.mm_manages_net and not self.no_net:
                             self.net.teardown()
                     self.user_disabled = True
@@ -2598,6 +2604,7 @@ class ModemDaemon:
                     return
                 self.bearer_connected = True
                 self.net_configured = True
+                self.last_ip_seen = self._current_ip_pair()
                 self.reactivate_attempts = 0
                 if not self.mm_manages_net:
                     self._apply_network()
@@ -2621,6 +2628,7 @@ class ModemDaemon:
                     self._deactivate_pdp()
                     self.bearer_connected = False
                     self.net_configured = False
+                    self.last_ip_seen = (None, None)
                     if not self.mm_manages_net and not self.no_net:
                         self.net.teardown()
                 self.state = "registered" if self._is_registered(require_lte=False) else "enabled"
@@ -2760,9 +2768,7 @@ class ModemDaemon:
                 self.write_status(force=True)
 
             last_health = time.monotonic()
-            last_ip_seen = (
-                (self.ip_cfg.get("ip4"), self.ip_cfg.get("ip6")) if self.ip_cfg else (None, None)
-            )
+            self.last_ip_seen = self._current_ip_pair()
             while not self.stop_requested:
                 self.pump(1.0, dispatch_mm=True)
                 if self.stop_requested:
@@ -2770,14 +2776,12 @@ class ModemDaemon:
                 now = time.monotonic()
 
                 # Apply updated IP configuration if the CP renews it.
-                cur_ip = (
-                    (self.ip_cfg.get("ip4"), self.ip_cfg.get("ip6")) if self.ip_cfg else (None, None)
-                )
-                if any(cur_ip) and cur_ip != last_ip_seen and self.bearer_connected:
+                cur_ip = self._current_ip_pair()
+                if any(cur_ip) and cur_ip != self.last_ip_seen and self.bearer_connected:
                     log("IP_CFG updated; refreshing network/bearer configuration")
                     if not self.mm_manages_net:
                         self._apply_network()
-                    last_ip_seen = cur_ip
+                    self.last_ip_seen = cur_ip
                     self.state = "connected"
                     self.reactivate_attempts = 0
                     self._sync_mm_state(MM_STATE_CONNECTED)
@@ -2809,9 +2813,7 @@ class ModemDaemon:
                             if self._is_registered(require_lte=False) and self._activate_pdp(settle_s=2.0):
                                 if not self.mm_manages_net:
                                     self._apply_network()
-                                last_ip_seen = (
-                                    (self.ip_cfg.get("ip4"), self.ip_cfg.get("ip6")) if self.ip_cfg else (None, None)
-                                )
+                                self.last_ip_seen = self._current_ip_pair()
                                 self.state = "connected"
                                 self.reactivate_attempts = 0
                                 self._sync_mm_state(MM_STATE_CONNECTED)

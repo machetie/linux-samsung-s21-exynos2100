@@ -226,7 +226,9 @@ class FakeMM:
     def finish_call(self, inv, sig=None, val=None, error=None):
         self.calls.append((sig, val, error))
 
+fake_td = tempfile.TemporaryDirectory()
 fake_cfg = mod.load_config("/nonexistent-p3s-modem.env")
+fake_cfg["runtime_dir"] = fake_td.name
 dm = mod.ModemDaemon(fake_cfg, no_net=True, enable_mm_dbus=False)
 dm.mm = FakeMM()
 dm.sim_ch = 1
@@ -271,6 +273,29 @@ check(
     dm.bearer_apn == "web.example" and dm.bearer_ip_type == mod.MM_IP_FAMILY_IPV6 and dm.bearer_created,
     f"apn={dm.bearer_apn} ip_type={dm.bearer_ip_type}",
 )
+class FakeInv:
+    def get_interface_name(self):
+        return "org.freedesktop.ModemManager1.Bearer"
+dm.mm_manages_net = True
+dm.user_disabled = False
+dm.ip_cfg = {"ip4": "192.0.2.5", "ip6": "2001:db8::5", "dns": [], "dns6": [], "mtu": 1500}
+dm._activate_pdp = lambda settle_s, apn=None, ip_type=None: True
+dm._deactivate_pdp = lambda: None
+dm.last_ip_seen = (None, None)
+dm._handle_mm_cmd("connect", {}, FakeInv())
+connect_err = dm.mm.calls[-1][2]
+ip_after_connect = dm.last_ip_seen
+dm._handle_mm_cmd("disconnect", {}, FakeInv())
+disconnect_err = dm.mm.calls[-1][2]
+check(
+    "MM1 connect/disconnect tracks last_ip_seen to prevent spurious IP_CFG refresh",
+    connect_err is None
+    and disconnect_err is None
+    and ip_after_connect == ("192.0.2.5", "2001:db8::5")
+    and dm.last_ip_seen == (None, None),
+    f"connect_err={connect_err} disconnect_err={disconnect_err} after_connect={ip_after_connect} after_disconnect={dm.last_ip_seen}",
+)
+fake_td.cleanup()
 
 # 9. systemd unit sanity
 unit_text = open(unit_path).read()
