@@ -17,12 +17,14 @@ import hashlib
 import ipaddress
 import json
 import os
+import queue
 import select
 import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 MODEM_SYS = "/sys/devices/platform/soc@0/14020000.modem"
@@ -54,7 +56,83 @@ DEFAULT_BOOT_WAIT = 15.0
 MAX_REACTIVATE_RETRIES = 3
 
 RAT_LTE = 33
-REG_OK = (2, 5, 6)  # home, roaming, SMS-only/registered? Wait: 2=home, 5=roaming, 6=emerg/roaming
+REG_OK = (2, 5, 6)  # 2=home, 5=roaming?, 6=roaming
+
+MM_BUS_NAME = "org.freedesktop.ModemManager1"
+MM_PATH = "/org/freedesktop/ModemManager1"
+MM_MODEM_PATH = "/org/freedesktop/ModemManager1/Modem/0"
+MM_SIM_PATH = "/org/freedesktop/ModemManager1/SIM/0"
+MM_BEARER_PATH = "/org/freedesktop/ModemManager1/Bearer/0"
+MM_VERSION = "1.24.0"
+
+# MMModemCapability
+MM_CAP_GSM_UMTS = 1 << 2
+MM_CAP_LTE = 1 << 3
+# MMModemMode
+MM_MODE_2G = 1 << 1
+MM_MODE_3G = 1 << 2
+MM_MODE_4G = 1 << 3
+# MMModemState
+MM_STATE_FAILED = -1
+MM_STATE_UNKNOWN = 0
+MM_STATE_INITIALIZING = 1
+MM_STATE_LOCKED = 2
+MM_STATE_DISABLED = 3
+MM_STATE_DISABLING = 4
+MM_STATE_ENABLING = 5
+MM_STATE_ENABLED = 6
+MM_STATE_SEARCHING = 7
+MM_STATE_REGISTERED = 8
+MM_STATE_DISCONNECTING = 9
+MM_STATE_CONNECTING = 10
+MM_STATE_CONNECTED = 11
+# MMModemStateChangeReason
+MM_REASON_UNKNOWN = 0
+MM_REASON_USER_REQUESTED = 1
+MM_REASON_FAILURE = 3
+# MMModemLock
+MM_LOCK_NONE = 1
+# MMModemPowerState
+MM_POWER_OFF = 1
+MM_POWER_LOW = 2
+MM_POWER_ON = 3
+# MMModemPortType
+MM_PORT_TYPE_NET = 2
+# MMModemAccessTechnology
+MM_ACT_UNKNOWN = 0
+MM_ACT_GSM = 1 << 1
+MM_ACT_GPRS = 1 << 3
+MM_ACT_EDGE = 1 << 4
+MM_ACT_UMTS = 1 << 5
+MM_ACT_HSDPA = 1 << 6
+MM_ACT_HSUPA = 1 << 7
+MM_ACT_HSPA = 1 << 8
+MM_ACT_HSPA_PLUS = 1 << 9
+MM_ACT_LTE = 1 << 14
+MM_ACT_5GNR = 1 << 15
+# MMModem3gppRegistrationState
+MM_REG_IDLE = 0
+MM_REG_HOME = 1
+MM_REG_SEARCHING = 2
+MM_REG_DENIED = 3
+MM_REG_UNKNOWN = 4
+MM_REG_ROAMING = 5
+MM_REG_EMERGENCY_ONLY = 8
+# MMModem3gppSubscriptionState
+MM_SUB_PROVISIONED = 2
+# MMModem3gppPacketServiceState
+MM_PS_DETACHED = 1
+MM_PS_ATTACHED = 2
+# MMBearerIpMethod / Family / Type
+MM_IP_METHOD_UNKNOWN = 0
+MM_IP_METHOD_STATIC = 2
+MM_IP_FAMILY_IPV4 = 1
+MM_IP_FAMILY_IPV6 = 2
+MM_IP_FAMILY_IPV4V6 = 4
+MM_BEARER_TYPE_DEFAULT = 1
+# MMSimType / Removability
+MM_SIM_TYPE_PHYSICAL = 1
+MM_SIM_REMOVABLE = 1
 
 
 def log(msg: str) -> None:
@@ -363,6 +441,18 @@ def parse_serving(pay: bytes) -> dict[str, object]:
     }
 
 
+def validate_ipv6(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    try:
+        addr = ipaddress.IPv6Address(raw)
+    except ipaddress.AddressValueError:
+        return None
+    if addr.is_unspecified or addr.is_multicast or addr.is_loopback:
+        return None
+    return str(addr)
+
+
 def parse_ip_cfg(pay: bytes) -> dict[str, object] | None:
     if len(pay) < 15:
         return None
@@ -372,7 +462,196 @@ def parse_ip_cfg(pay: bytes) -> dict[str, object] | None:
     dns1 = validate_ipv4(ipaddress.IPv4Address(pay[7:11]).compressed) if (field & 0x02) else None
     dns2 = validate_ipv4(ipaddress.IPv4Address(pay[11:15]).compressed) if (field & 0x04) else None
     dns = [d for d in (dns1, dns2) if d]
-    return {"cid": cid, "field": field, "ip4": ip4, "dns1": dns1, "dns2": dns2, "dns": dns}
+    ip6 = None
+    dns6: list[str] = []
+    if len(pay) >= 51 and (field & 0x0040):
+        ip6 = validate_ipv6(ipaddress.IPv6Address(pay[35:51]).compressed)
+    if len(pay) >= 115 and (field & 0x0100):
+        d6_1 = validate_ipv6(ipaddress.IPv6Address(pay[99:115]).compressed)
+        if d6_1:
+            dns6.append(d6_1)
+    if len(pay) >= 131 and (field & 0x0200):
+        d6_2 = validate_ipv6(ipaddress.IPv6Address(pay[115:131]).compressed)
+        if d6_2:
+            dns6.append(d6_2)
+    mtu = 1500
+    if len(pay) >= 154 and (field & 0x2000):
+        cand = int.from_bytes(pay[152:154], "little")
+        if 576 <= cand <= 9000:
+            mtu = cand
+    return {
+        "cid": cid,
+        "field": field,
+        "ip4": ip4,
+        "dns1": dns1,
+        "dns2": dns2,
+        "dns": dns,
+        "ip6": ip6,
+        "dns6": dns6,
+        "mtu": mtu,
+    }
+
+
+def parse_net_identity(pay: bytes) -> str | None:
+    """Decode SIPC NET_IDENTITY (0x08,0x0c) long/short operator name."""
+    if len(pay) < 6:
+        return None
+    # Observed s5123ap wire layout: [0x00, 0xff, 0x01, name_len, dcs, name...]
+    nlen = pay[3]
+    if 0 < nlen <= len(pay) - 5:
+        raw = pay[5:5 + nlen].split(b"\x00", 1)[0]
+        name = "".join(ch for ch in raw.decode("utf-8", "ignore") if 0x20 <= ord(ch) <= 0x7E).strip()
+        if name:
+            return name
+    # Fallback: scan short/long blocks starting at offset 5 for printable ASCII.
+    raw = pay[5:45].split(b"\x00", 1)[0]
+    name = "".join(ch for ch in raw.decode("ascii", "ignore") if 0x20 <= ord(ch) <= 0x7E).strip()
+    return name or None
+
+
+def parse_me_version(pay: bytes) -> dict[str, str]:
+    """Decode SIPC MISC_ME_VERSION (0x0a,0x01)."""
+    out: dict[str, str] = {}
+    if len(pay) >= 33:
+        out["sw"] = pay[1:33].split(b"\x00", 1)[0].decode("ascii", "ignore").strip()
+    if len(pay) >= 65:
+        out["hw"] = pay[33:65].split(b"\x00", 1)[0].decode("ascii", "ignore").strip()
+    return out
+
+
+def parse_icon_info(pay: bytes) -> dict[str, int]:
+    """Decode SIPC DISP_ICON_INFO (0x07,0x01)."""
+    out: dict[str, int] = {}
+    if len(pay) >= 11 and pay[10] <= 5:
+        out["bars"] = pay[10]
+    elif len(pay) >= 2 and (pay[0] & 0x01) and pay[1] <= 5:
+        out["bars"] = pay[1]
+    return out
+
+
+def parse_rssi_info(pay: bytes, rat: int | None) -> dict[str, int]:
+    """Decode SIPC DISP_RSSI_INFO (0x07,0x06) unsolicited (len>=5) or GET (len==1)."""
+    out: dict[str, int] = {}
+    if len(pay) >= 5:
+        if rat == RAT_LTE:
+            rsrp_neg = pay[4] if 40 <= pay[4] <= 145 else pay[0]
+            if 40 <= rsrp_neg <= 145:
+                rsrp = -rsrp_neg
+                out["rsrp_dbm"] = rsrp
+                out["rssi_dbm"] = -pay[0] if 40 <= pay[0] <= 145 else rsrp
+                out["pct"] = max(0, min(100, round((rsrp + 125) * 100 / 45)))
+        elif rat in (4, 5, 6, 7, 8, 9, 10):
+            if 40 <= pay[0] <= 125:
+                rssi = -pay[0]
+                out["rssi_dbm"] = rssi
+                out["pct"] = max(0, min(100, round((rssi + 115) * 100 / 60)))
+        else:
+            if 40 <= pay[0] <= 120:
+                out["rssi_dbm"] = -pay[0]
+            if pay[1] <= 31:
+                out["asu"] = pay[1]
+                out["pct"] = max(0, min(100, round(pay[1] * 100 / 31)))
+            elif "rssi_dbm" in out:
+                out["pct"] = max(0, min(100, round((out["rssi_dbm"] + 113) * 100 / 62)))
+    elif len(pay) == 1 and pay[0] <= 45:
+        out["raw_get"] = pay[0]
+    return out
+
+
+def compute_signal_pct(rssi_info: dict[str, int], icon_info: dict[str, int]) -> int:
+    if "pct" in rssi_info:
+        return max(0, min(100, int(rssi_info["pct"])))
+    if "bars" in icon_info:
+        return max(0, min(100, int(icon_info["bars"]) * 25))
+    return 0
+
+
+def rat_to_mm_access_tech(rat: int | None, edge_flag: int = 0) -> int:
+    if rat == RAT_LTE:
+        return MM_ACT_LTE
+    if rat == 3:
+        return MM_ACT_EDGE if edge_flag else MM_ACT_GPRS
+    if rat in (0, 1, 2):
+        return MM_ACT_GSM
+    if rat == 4:
+        return MM_ACT_UMTS
+    if rat == 5:
+        return MM_ACT_HSDPA
+    if rat == 6:
+        return MM_ACT_HSUPA
+    if rat == 7:
+        return MM_ACT_HSPA
+    if rat == 8:
+        return MM_ACT_HSPA_PLUS
+    if rat in (34, 35):
+        return MM_ACT_5GNR
+    return MM_ACT_UNKNOWN
+
+
+def reg_to_mm_3gpp_reg(reg: int | None) -> int:
+    if reg == 2:
+        return MM_REG_HOME
+    if reg == 6:
+        return MM_REG_ROAMING
+    if reg in (3, 7):
+        return MM_REG_SEARCHING
+    if reg == 4:
+        return MM_REG_EMERGENCY_ONLY
+    if reg == 5:
+        return MM_REG_UNKNOWN
+    return MM_REG_IDLE
+
+
+def read_iface_bytes(iface: str) -> tuple[int, int]:
+    rx = 0
+    tx = 0
+    try:
+        rx = int(read_text(f"/sys/class/net/{iface}/statistics/rx_bytes"))
+    except (OSError, ValueError):
+        pass
+    try:
+        tx = int(read_text(f"/sys/class/net/{iface}/statistics/tx_bytes"))
+    except (OSError, ValueError):
+        pass
+    return rx, tx
+
+
+def build_bearer_ip4_config(ip_cfg: dict[str, object] | None, mtu: int = 1500) -> dict[str, object]:
+    if not ip_cfg or not ip_cfg.get("ip4"):
+        return {"method": ("u", MM_IP_METHOD_UNKNOWN)}
+    use_mtu = int(ip_cfg.get("mtu") or mtu)
+    out: dict[str, object] = {
+        "method": ("u", MM_IP_METHOD_STATIC),
+        "address": ("s", str(ip_cfg["ip4"])),
+        "prefix": ("u", 32),
+        "mtu": ("u", use_mtu),
+    }
+    dns = list(ip_cfg.get("dns") or [])
+    for idx, d in enumerate(dns[:3], start=1):
+        out[f"dns{idx}"] = ("s", str(d))
+    return out
+
+
+def build_bearer_ip6_config(ip_cfg: dict[str, object] | None, mtu: int = 1500) -> dict[str, object]:
+    if not ip_cfg or not ip_cfg.get("ip6"):
+        return {"method": ("u", MM_IP_METHOD_UNKNOWN)}
+    use_mtu = int(ip_cfg.get("mtu") or mtu)
+    gw6 = validate_ipv6(str(ip_cfg["gw6"])) if ip_cfg.get("gw6") else "::"
+    out: dict[str, object] = {
+        "method": ("u", MM_IP_METHOD_STATIC),
+        "address": ("s", str(ip_cfg["ip6"])),
+        "prefix": ("u", 128),
+        "gateway": ("s", gw6 or "::"),
+        "mtu": ("u", use_mtu),
+    }
+    dns6 = list(ip_cfg.get("dns6") or [])
+    for idx, d in enumerate(dns6[:3], start=1):
+        out[f"dns{idx}"] = ("s", str(d))
+    return out
+
+
+def device_identifier_for(modem_sys: str) -> str:
+    return hashlib.sha1(f"p3s-s5123ap:{modem_sys}".encode("utf-8")).hexdigest()[:32]
 
 
 class SipcDeframer:
@@ -767,17 +1046,816 @@ class NetConfigurator:
         self.applied_dns = []
 
 
+# ---------- ModemManager1 D-Bus bridge (GLib/Gio on dedicated thread) ----------
+
+
+MM_ROOT_XML = """
+<node>
+  <interface name="org.freedesktop.DBus.ObjectManager">
+    <method name="GetManagedObjects">
+      <arg name="object_paths_interfaces_and_properties" type="a{oa{sa{sv}}}" direction="out"/>
+    </method>
+    <signal name="InterfacesAdded">
+      <arg name="object_path" type="o"/>
+      <arg name="interfaces_and_properties" type="a{sa{sv}}"/>
+    </signal>
+    <signal name="InterfacesRemoved">
+      <arg name="object_path" type="o"/>
+      <arg name="interfaces" type="as"/>
+    </signal>
+  </interface>
+</node>
+"""
+
+MM_MANAGER_XML = """
+<node>
+  <interface name="org.freedesktop.ModemManager1">
+    <method name="ScanDevices"/>
+    <method name="SetLogging">
+      <arg name="level" type="s" direction="in"/>
+    </method>
+    <method name="ReportKernelEvent">
+      <arg name="properties" type="a{sv}" direction="in"/>
+    </method>
+    <method name="InhibitDevice">
+      <arg name="uid" type="s" direction="in"/>
+      <arg name="inhibit" type="b" direction="in"/>
+    </method>
+    <property name="Version" type="s" access="read"/>
+  </interface>
+</node>
+"""
+
+MM_MODEM_XML = """
+<node>
+  <interface name="org.freedesktop.ModemManager1.Modem">
+    <method name="Enable">
+      <arg name="enable" type="b" direction="in"/>
+    </method>
+    <method name="ListBearers">
+      <arg name="bearers" type="ao" direction="out"/>
+    </method>
+    <method name="CreateBearer">
+      <arg name="properties" type="a{sv}" direction="in"/>
+      <arg name="path" type="o" direction="out"/>
+    </method>
+    <method name="DeleteBearer">
+      <arg name="bearer" type="o" direction="in"/>
+    </method>
+    <method name="Reset"/>
+    <method name="FactoryReset">
+      <arg name="code" type="s" direction="in"/>
+    </method>
+    <method name="SetPowerState">
+      <arg name="state" type="u" direction="in"/>
+    </method>
+    <method name="SetCurrentCapabilities">
+      <arg name="capabilities" type="u" direction="in"/>
+    </method>
+    <method name="SetCurrentModes">
+      <arg name="modes" type="(uu)" direction="in"/>
+    </method>
+    <method name="SetCurrentBands">
+      <arg name="bands" type="au" direction="in"/>
+    </method>
+    <method name="SetPrimarySimSlot">
+      <arg name="sim_slot" type="u" direction="in"/>
+    </method>
+    <method name="GetCellInfo">
+      <arg name="cell_info" type="aa{sv}" direction="out"/>
+    </method>
+    <method name="Command">
+      <arg name="cmd" type="s" direction="in"/>
+      <arg name="timeout" type="u" direction="in"/>
+      <arg name="response" type="s" direction="out"/>
+    </method>
+    <signal name="StateChanged">
+      <arg name="old" type="i"/>
+      <arg name="new" type="i"/>
+      <arg name="reason" type="u"/>
+    </signal>
+    <property name="Sim" type="o" access="read"/>
+    <property name="SimSlots" type="ao" access="read"/>
+    <property name="PrimarySimSlot" type="u" access="read"/>
+    <property name="Bearers" type="ao" access="read"/>
+    <property name="SupportedCapabilities" type="au" access="read"/>
+    <property name="CurrentCapabilities" type="u" access="read"/>
+    <property name="MaxBearers" type="u" access="read"/>
+    <property name="MaxActiveBearers" type="u" access="read"/>
+    <property name="MaxActiveMultiplexedBearers" type="u" access="read"/>
+    <property name="Manufacturer" type="s" access="read"/>
+    <property name="Model" type="s" access="read"/>
+    <property name="Revision" type="s" access="read"/>
+    <property name="CarrierConfiguration" type="s" access="read"/>
+    <property name="CarrierConfigurationRevision" type="s" access="read"/>
+    <property name="HardwareRevision" type="s" access="read"/>
+    <property name="DeviceIdentifier" type="s" access="read"/>
+    <property name="Device" type="s" access="read"/>
+    <property name="Physdev" type="s" access="read"/>
+    <property name="Drivers" type="as" access="read"/>
+    <property name="Plugin" type="s" access="read"/>
+    <property name="PrimaryPort" type="s" access="read"/>
+    <property name="Ports" type="a(su)" access="read"/>
+    <property name="EquipmentIdentifier" type="s" access="read"/>
+    <property name="UnlockRequired" type="u" access="read"/>
+    <property name="UnlockRetries" type="a{uu}" access="read"/>
+    <property name="State" type="i" access="read"/>
+    <property name="StateFailedReason" type="u" access="read"/>
+    <property name="AccessTechnologies" type="u" access="read"/>
+    <property name="SignalQuality" type="(ub)" access="read"/>
+    <property name="OwnNumbers" type="as" access="read"/>
+    <property name="PowerState" type="u" access="read"/>
+    <property name="SupportedModes" type="a(uu)" access="read"/>
+    <property name="CurrentModes" type="(uu)" access="read"/>
+    <property name="SupportedBands" type="au" access="read"/>
+    <property name="CurrentBands" type="au" access="read"/>
+    <property name="SupportedIpFamilies" type="u" access="read"/>
+  </interface>
+  <interface name="org.freedesktop.ModemManager1.Modem.Modem3gpp">
+    <method name="Register">
+      <arg name="operator_id" type="s" direction="in"/>
+    </method>
+    <method name="Scan">
+      <arg name="results" type="aa{sv}" direction="out"/>
+    </method>
+    <method name="SetEpsUeModeOperation">
+      <arg name="mode" type="u" direction="in"/>
+    </method>
+    <method name="SetInitialEpsBearerSettings">
+      <arg name="settings" type="a{sv}" direction="in"/>
+    </method>
+    <method name="SetNr5gRegistrationSettings">
+      <arg name="settings" type="a{sv}" direction="in"/>
+    </method>
+    <method name="DisableFacilityLock">
+      <arg name="properties" type="(us)" direction="in"/>
+    </method>
+    <method name="SetCarrierLock">
+      <arg name="carrier_lock_data" type="ay" direction="in"/>
+    </method>
+    <method name="SetPacketServiceState">
+      <arg name="state" type="u" direction="in"/>
+    </method>
+    <property name="Imei" type="s" access="read"/>
+    <property name="RegistrationState" type="u" access="read"/>
+    <property name="NetworkRejection" type="a{sv}" access="read"/>
+    <property name="OperatorCode" type="s" access="read"/>
+    <property name="OperatorName" type="s" access="read"/>
+    <property name="EnabledFacilityLocks" type="u" access="read"/>
+    <property name="SubscriptionState" type="u" access="read"/>
+    <property name="EpsUeModeOperation" type="u" access="read"/>
+    <property name="Pco" type="a(ubay)" access="read"/>
+    <property name="InitialEpsBearer" type="o" access="read"/>
+    <property name="InitialEpsBearerSettings" type="a{sv}" access="read"/>
+    <property name="PacketServiceState" type="u" access="read"/>
+    <property name="Nr5gRegistrationSettings" type="a{sv}" access="read"/>
+  </interface>
+  <interface name="org.freedesktop.ModemManager1.Modem.Signal">
+    <method name="Setup">
+      <arg name="rate" type="u" direction="in"/>
+    </method>
+    <method name="SetupThresholds">
+      <arg name="settings" type="a{sv}" direction="in"/>
+    </method>
+    <property name="Rate" type="u" access="read"/>
+    <property name="RssiThreshold" type="u" access="read"/>
+    <property name="ErrorRateThreshold" type="b" access="read"/>
+    <property name="Cdma" type="a{sv}" access="read"/>
+    <property name="Evdo" type="a{sv}" access="read"/>
+    <property name="Gsm" type="a{sv}" access="read"/>
+    <property name="Umts" type="a{sv}" access="read"/>
+    <property name="Lte" type="a{sv}" access="read"/>
+    <property name="Nr5g" type="a{sv}" access="read"/>
+  </interface>
+  <interface name="org.freedesktop.ModemManager1.Modem.Simple">
+    <method name="Connect">
+      <arg name="properties" type="a{sv}" direction="in"/>
+      <arg name="bearer" type="o" direction="out"/>
+    </method>
+    <method name="Disconnect">
+      <arg name="bearer" type="o" direction="in"/>
+    </method>
+    <method name="GetStatus">
+      <arg name="properties" type="a{sv}" direction="out"/>
+    </method>
+  </interface>
+</node>
+"""
+
+MM_SIM_XML = """
+<node>
+  <interface name="org.freedesktop.ModemManager1.Sim">
+    <method name="SendPin">
+      <arg name="pin" type="s" direction="in"/>
+    </method>
+    <method name="SendPuk">
+      <arg name="puk" type="s" direction="in"/>
+      <arg name="pin" type="s" direction="in"/>
+    </method>
+    <method name="EnablePin">
+      <arg name="pin" type="s" direction="in"/>
+      <arg name="enabled" type="b" direction="in"/>
+    </method>
+    <method name="ChangePin">
+      <arg name="old_pin" type="s" direction="in"/>
+      <arg name="new_pin" type="s" direction="in"/>
+    </method>
+    <method name="SetPreferredNetworks">
+      <arg name="preferred_networks" type="a(su)" direction="in"/>
+    </method>
+    <property name="Active" type="b" access="read"/>
+    <property name="SimIdentifier" type="s" access="read"/>
+    <property name="Imsi" type="s" access="read"/>
+    <property name="Eid" type="s" access="read"/>
+    <property name="OperatorIdentifier" type="s" access="read"/>
+    <property name="OperatorName" type="s" access="read"/>
+    <property name="EmergencyNumbers" type="as" access="read"/>
+    <property name="PreferredNetworks" type="a(su)" access="read"/>
+    <property name="Gid1" type="ay" access="read"/>
+    <property name="Gid2" type="ay" access="read"/>
+    <property name="SimType" type="u" access="read"/>
+    <property name="EsimStatus" type="u" access="read"/>
+    <property name="Removability" type="u" access="read"/>
+  </interface>
+</node>
+"""
+
+MM_BEARER_XML = """
+<node>
+  <interface name="org.freedesktop.ModemManager1.Bearer">
+    <method name="Connect"/>
+    <method name="Disconnect"/>
+    <property name="Interface" type="s" access="read"/>
+    <property name="Connected" type="b" access="read"/>
+    <property name="ConnectionError" type="(ss)" access="read"/>
+    <property name="Suspended" type="b" access="read"/>
+    <property name="Multiplexed" type="b" access="read"/>
+    <property name="Ip4Config" type="a{sv}" access="read"/>
+    <property name="Ip6Config" type="a{sv}" access="read"/>
+    <property name="Stats" type="a{sv}" access="read"/>
+    <property name="ReloadStatsSupported" type="b" access="read"/>
+    <property name="IpTimeout" type="u" access="read"/>
+    <property name="BearerType" type="u" access="read"/>
+    <property name="ProfileId" type="i" access="read"/>
+    <property name="Properties" type="a{sv}" access="read"/>
+  </interface>
+</node>
+"""
+
+
+class MM1DBusBridge:
+    """Exports org.freedesktop.ModemManager1 on the system bus for mmcli/NM/deck."""
+
+    def __init__(self, daemon: "ModemDaemon") -> None:
+        self.daemon = daemon
+        self.cmd_q: queue.Queue[tuple[str, dict[str, object], object]] = queue.Queue()
+        self.wake_r, self.wake_w = os.pipe()
+        os.set_blocking(self.wake_r, False)
+        os.set_blocking(self.wake_w, False)
+        self.lock = threading.Lock()
+        self.ready = threading.Event()
+        self.name_acquired = threading.Event()
+        self.start_error: str | None = None
+        self.conn = None
+        self.loop = None
+        self.thread: threading.Thread | None = None
+        self.owner_id = 0
+        self.reg_ids: list[int] = []
+        self.GLib = None
+        self.Gio = None
+        self.modem_state = MM_STATE_INITIALIZING
+        self.modem_exposed = False
+        self.props: dict[str, dict[str, dict[str, object]]] = {}
+        self.active = False
+
+    def _default_props(self) -> dict[str, dict[str, dict[str, object]]]:
+        iface = str(self.daemon.cfg["iface"])
+        modem_sys = str(self.daemon.cfg["modem_sys"])
+        apn = str(self.daemon.cfg["apn"])
+        return {
+            MM_PATH: {
+                "org.freedesktop.ModemManager1": {
+                    "Version": ("s", MM_VERSION),
+                }
+            },
+            MM_MODEM_PATH: {
+                "org.freedesktop.ModemManager1.Modem": {
+                    "Sim": ("o", "/"),
+                    "SimSlots": ("ao", []),
+                    "PrimarySimSlot": ("u", 1),
+                    "Bearers": ("ao", []),
+                    "SupportedCapabilities": ("au", [MM_CAP_GSM_UMTS | MM_CAP_LTE]),
+                    "CurrentCapabilities": ("u", MM_CAP_GSM_UMTS | MM_CAP_LTE),
+                    "MaxBearers": ("u", 1),
+                    "MaxActiveBearers": ("u", 1),
+                    "MaxActiveMultiplexedBearers": ("u", 0),
+                    "Manufacturer": ("s", "Samsung"),
+                    "Model": ("s", "SM-G998B (Shannon s5123ap)"),
+                    "Revision": ("s", ""),
+                    "CarrierConfiguration": ("s", ""),
+                    "CarrierConfigurationRevision": ("s", ""),
+                    "HardwareRevision": ("s", ""),
+                    "DeviceIdentifier": ("s", device_identifier_for(modem_sys)),
+                    "Device": ("s", modem_sys),
+                    "Physdev": ("s", modem_sys),
+                    "Drivers": ("as", ["exynos-cpboot"]),
+                    "Plugin": ("s", "samsung-sipc"),
+                    "PrimaryPort": ("s", iface),
+                    "Ports": ("a(su)", [(iface, MM_PORT_TYPE_NET)]),
+                    "EquipmentIdentifier": ("s", ""),
+                    "UnlockRequired": ("u", MM_LOCK_NONE),
+                    "UnlockRetries": ("a{uu}", {}),
+                    "State": ("i", MM_STATE_INITIALIZING),
+                    "StateFailedReason": ("u", 0),
+                    "AccessTechnologies": ("u", MM_ACT_UNKNOWN),
+                    "SignalQuality": ("(ub)", (0, False)),
+                    "OwnNumbers": ("as", []),
+                    "PowerState": ("u", MM_POWER_ON),
+                    "SupportedModes": ("a(uu)", [
+                        (MM_MODE_2G | MM_MODE_3G | MM_MODE_4G, MM_MODE_4G),
+                        (MM_MODE_2G | MM_MODE_3G | MM_MODE_4G, 0),
+                        (MM_MODE_4G, 0),
+                        (MM_MODE_2G | MM_MODE_3G, 0),
+                        (MM_MODE_2G, 0),
+                        (MM_MODE_3G, 0),
+                    ]),
+                    "CurrentModes": ("(uu)", (MM_MODE_2G | MM_MODE_3G | MM_MODE_4G, MM_MODE_4G)),
+                    "SupportedBands": ("au", [0]),
+                    "CurrentBands": ("au", [0]),
+                    "SupportedIpFamilies": ("u", MM_IP_FAMILY_IPV4 | MM_IP_FAMILY_IPV6 | MM_IP_FAMILY_IPV4V6),
+                },
+                "org.freedesktop.ModemManager1.Modem.Modem3gpp": {
+                    "Imei": ("s", ""),
+                    "RegistrationState": ("u", MM_REG_IDLE),
+                    "NetworkRejection": ("a{sv}", {}),
+                    "OperatorCode": ("s", ""),
+                    "OperatorName": ("s", ""),
+                    "EnabledFacilityLocks": ("u", 0),
+                    "SubscriptionState": ("u", MM_SUB_PROVISIONED),
+                    "EpsUeModeOperation": ("u", 0),
+                    "Pco": ("a(ubay)", []),
+                    "InitialEpsBearer": ("o", "/"),
+                    "InitialEpsBearerSettings": ("a{sv}", {"apn": ("s", apn)}),
+                    "PacketServiceState": ("u", MM_PS_DETACHED),
+                    "Nr5gRegistrationSettings": ("a{sv}", {}),
+                },
+                "org.freedesktop.ModemManager1.Modem.Signal": {
+                    "Rate": ("u", 5),
+                    "RssiThreshold": ("u", 0),
+                    "ErrorRateThreshold": ("b", False),
+                    "Cdma": ("a{sv}", {}),
+                    "Evdo": ("a{sv}", {}),
+                    "Gsm": ("a{sv}", {}),
+                    "Umts": ("a{sv}", {}),
+                    "Lte": ("a{sv}", {}),
+                    "Nr5g": ("a{sv}", {}),
+                },
+            },
+            MM_SIM_PATH: {
+                "org.freedesktop.ModemManager1.Sim": {
+                    "Active": ("b", True),
+                    "SimIdentifier": ("s", ""),
+                    "Imsi": ("s", ""),
+                    "Eid": ("s", ""),
+                    "OperatorIdentifier": ("s", ""),
+                    "OperatorName": ("s", ""),
+                    "EmergencyNumbers": ("as", ["112", "911"]),
+                    "PreferredNetworks": ("a(su)", []),
+                    "Gid1": ("ay", b""),
+                    "Gid2": ("ay", b""),
+                    "SimType": ("u", MM_SIM_TYPE_PHYSICAL),
+                    "EsimStatus": ("u", 0),
+                    "Removability": ("u", MM_SIM_REMOVABLE),
+                }
+            },
+            MM_BEARER_PATH: {
+                "org.freedesktop.ModemManager1.Bearer": {
+                    "Interface": ("s", iface),
+                    "Connected": ("b", False),
+                    "ConnectionError": ("(ss)", ("", "")),
+                    "Suspended": ("b", False),
+                    "Multiplexed": ("b", False),
+                    "Ip4Config": ("a{sv}", {"method": ("u", MM_IP_METHOD_UNKNOWN)}),
+                    "Ip6Config": ("a{sv}", {"method": ("u", MM_IP_METHOD_UNKNOWN)}),
+                    "Stats": ("a{sv}", {}),
+                    "ReloadStatsSupported": ("b", True),
+                    "IpTimeout": ("u", 25),
+                    "BearerType": ("u", MM_BEARER_TYPE_DEFAULT),
+                    "ProfileId": ("i", int(self.daemon.cfg["cid"])),
+                    "Properties": ("a{sv}", {"apn": ("s", apn), "ip-type": ("u", MM_IP_FAMILY_IPV4V6)}),
+                }
+            },
+        }
+
+    def _to_variant(self, sig: str, val: object):
+        GLib = self.GLib
+        if sig == "a{sv}":
+            out = {}
+            for k, item in dict(val).items():
+                if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str):
+                    out[k] = self._to_variant(item[0], item[1])
+                elif isinstance(item, GLib.Variant):
+                    out[k] = item
+            return GLib.Variant("a{sv}", out)
+        if sig == "ay":
+            return GLib.Variant("ay", list(val))
+        return GLib.Variant(sig, val)
+
+    def _iface_dict_variant(self, path: str) -> dict[str, dict[str, object]]:
+        out: dict[str, dict[str, object]] = {}
+        with self.lock:
+            for ifname, pmap in self.props.get(path, {}).items():
+                out[ifname] = {k: self._to_variant(sig, v) for k, (sig, v) in pmap.items()}
+        if path == MM_MODEM_PATH:
+            out["org.freedesktop.ModemManager1.Modem.Simple"] = {}
+        return out
+
+    def start(self, timeout_s: float = 10.0) -> bool:
+        try:
+            import gi
+            gi.require_version("GLib", "2.0")
+            gi.require_version("Gio", "2.0")
+            from gi.repository import Gio, GLib
+        except Exception as exc:
+            log(f"MM1 D-Bus disabled (PyGObject unavailable: {exc})")
+            return False
+        self.GLib = GLib
+        self.Gio = Gio
+        self.props = self._default_props()
+        self.thread = threading.Thread(target=self._run_loop, name="p3s-mm-dbus", daemon=True)
+        self.thread.start()
+        self.ready.wait(timeout=timeout_s)
+        if self.start_error:
+            log(f"MM1 D-Bus failed: {self.start_error}")
+            return False
+        self.name_acquired.wait(timeout=timeout_s)
+        if not self.name_acquired.is_set():
+            log("MM1 D-Bus name org.freedesktop.ModemManager1 not acquired")
+            self.stop()
+            return False
+        self.active = True
+        log(f"MM1 D-Bus active on {MM_BUS_NAME} ({MM_MODEM_PATH})")
+        return True
+
+    def stop(self) -> None:
+        self.active = False
+        if self.loop is not None and self.GLib is not None:
+            self.GLib.idle_add(self._shutdown_in_loop)
+        if self.thread is not None:
+            self.thread.join(timeout=3.0)
+            self.thread = None
+        for fd in (self.wake_r, self.wake_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _shutdown_in_loop(self) -> bool:
+        if self.conn is not None:
+            if self.modem_exposed:
+                self._emit_interfaces_removed(MM_MODEM_PATH)
+                self.modem_exposed = False
+            for rid in self.reg_ids:
+                try:
+                    self.conn.unregister_object(rid)
+                except Exception:
+                    pass
+            self.reg_ids.clear()
+        if self.owner_id and self.Gio is not None:
+            try:
+                self.Gio.bus_unown_name(self.owner_id)
+            except Exception:
+                pass
+            self.owner_id = 0
+        if self.loop is not None:
+            self.loop.quit()
+        return False
+
+    def _run_loop(self) -> None:
+        GLib = self.GLib
+        Gio = self.Gio
+        try:
+            self.conn = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+            self._register_objects()
+            self.owner_id = Gio.bus_own_name_on_connection(
+                self.conn,
+                MM_BUS_NAME,
+                Gio.BusNameOwnerFlags.NONE,
+                self._on_name_acquired,
+                self._on_name_lost,
+            )
+            self.loop = GLib.MainLoop()
+            self.ready.set()
+            self.loop.run()
+        except Exception as exc:
+            self.start_error = str(exc)
+            self.ready.set()
+
+    def _on_name_acquired(self, _conn, name: str) -> None:
+        self.name_acquired.set()
+        log(f"MM1 D-Bus acquired {name}")
+        if self.modem_exposed:
+            self._emit_interfaces_added(MM_MODEM_PATH)
+
+    def expose_modem(self) -> None:
+        if self.modem_exposed or not self.active:
+            return
+        self.modem_exposed = True
+        if self.conn is not None and self.GLib is not None:
+            self.GLib.idle_add(lambda: (self._emit_interfaces_added(MM_MODEM_PATH), False)[1])
+
+    def _emit_interfaces_removed(self, path: str) -> None:
+        if self.conn is None or self.GLib is None:
+            return
+        try:
+            ifaces = [
+                "org.freedesktop.ModemManager1.Modem",
+                "org.freedesktop.ModemManager1.Modem.Modem3gpp",
+                "org.freedesktop.ModemManager1.Modem.Signal",
+                "org.freedesktop.ModemManager1.Modem.Simple",
+            ]
+            self.conn.emit_signal(
+                None,
+                MM_PATH,
+                "org.freedesktop.DBus.ObjectManager",
+                "InterfacesRemoved",
+                self.GLib.Variant("(oas)", (path, ifaces)),
+            )
+        except Exception as exc:
+            log(f"MM1 InterfacesRemoved error: {exc}")
+
+    def _on_name_lost(self, _conn, name: str) -> None:
+        if self.active:
+            log(f"MM1 D-Bus lost {name}")
+
+    def _register_objects(self) -> None:
+        Gio = self.Gio
+        for path, xml in (
+            (MM_PATH, MM_ROOT_XML),
+            (MM_PATH, MM_MANAGER_XML),
+            (MM_MODEM_PATH, MM_MODEM_XML),
+            (MM_SIM_PATH, MM_SIM_XML),
+            (MM_BEARER_PATH, MM_BEARER_XML),
+        ):
+            info = Gio.DBusNodeInfo.new_for_xml(xml)
+            for iface_info in info.interfaces:
+                rid = self.conn.register_object(
+                    path,
+                    iface_info,
+                    self._on_method_call,
+                    self._on_get_property,
+                    None,
+                )
+                self.reg_ids.append(rid)
+
+    def _on_get_property(self, _conn, _sender, path, interface_name, property_name):
+        with self.lock:
+            entry = self.props.get(path, {}).get(interface_name, {}).get(property_name)
+        if entry is None:
+            return None
+        sig, val = entry
+        if path == MM_BEARER_PATH and property_name == "Stats":
+            rx, tx = read_iface_bytes(str(self.daemon.cfg["iface"]))
+            val = {"rx-bytes": ("t", rx), "tx-bytes": ("t", tx)}
+        return self._to_variant(sig, val)
+
+    def _enqueue(self, cmd: str, args: dict[str, object], invocation) -> None:
+        self.cmd_q.put((cmd, args, invocation))
+        try:
+            os.write(self.wake_w, b"1")
+        except OSError:
+            pass
+
+    def finish_call(self, invocation, result_sig: str | None = None, result_val=None, error: tuple[str, str] | None = None) -> None:
+        if invocation is None or self.GLib is None:
+            return
+
+        def _done():
+            try:
+                if error is not None:
+                    invocation.return_dbus_error(error[0], error[1])
+                elif result_sig is None:
+                    invocation.return_value(None)
+                else:
+                    invocation.return_value(self.GLib.Variant(result_sig, result_val))
+            except Exception as exc:
+                log(f"MM1 D-Bus reply error: {exc}")
+            return False
+
+        self.GLib.idle_add(_done)
+
+    def update_props(self, path: str, iface_name: str, updates: dict[str, tuple[str, object]]) -> None:
+        if not updates:
+            return
+        changed: dict[str, object] = {}
+        with self.lock:
+            target = self.props.setdefault(path, {}).setdefault(iface_name, {})
+            for k, (sig, val) in updates.items():
+                if target.get(k) != (sig, val):
+                    target[k] = (sig, val)
+                    changed[k] = (sig, val)
+        if not changed or self.conn is None or self.GLib is None:
+            return
+
+        def _emit():
+            try:
+                vdict = {k: self._to_variant(sig, val) for k, (sig, val) in changed.items()}
+                self.conn.emit_signal(
+                    None,
+                    path,
+                    "org.freedesktop.DBus.Properties",
+                    "PropertiesChanged",
+                    self.GLib.Variant("(sa{sv}as)", (iface_name, vdict, [])),
+                )
+            except Exception as exc:
+                log(f"MM1 PropertiesChanged error: {exc}")
+            return False
+
+        self.GLib.idle_add(_emit)
+
+    def set_modem_state(self, new_state: int, reason: int = MM_REASON_UNKNOWN) -> None:
+        old_state = self.modem_state
+        if old_state == new_state:
+            return
+        self.modem_state = new_state
+        self.update_props(
+            MM_MODEM_PATH,
+            "org.freedesktop.ModemManager1.Modem",
+            {"State": ("i", new_state)},
+        )
+        if self.conn is None or self.GLib is None:
+            return
+
+        def _emit():
+            try:
+                self.conn.emit_signal(
+                    None,
+                    MM_MODEM_PATH,
+                    "org.freedesktop.ModemManager1.Modem",
+                    "StateChanged",
+                    self.GLib.Variant("(iiu)", (old_state, new_state, reason)),
+                )
+            except Exception as exc:
+                log(f"MM1 StateChanged error: {exc}")
+            return False
+
+        self.GLib.idle_add(_emit)
+
+    def _emit_interfaces_added(self, path: str) -> None:
+        if self.conn is None or self.GLib is None:
+            return
+        try:
+            ifaces = self._iface_dict_variant(path)
+            self.conn.emit_signal(
+                None,
+                MM_PATH,
+                "org.freedesktop.DBus.ObjectManager",
+                "InterfacesAdded",
+                self.GLib.Variant("(oa{sa{sv}})", (path, ifaces)),
+            )
+        except Exception as exc:
+            log(f"MM1 InterfacesAdded error: {exc}")
+
+    def _on_method_call(self, _conn, _sender, path, interface_name, method_name, params, invocation) -> None:
+        GLib = self.GLib
+        if interface_name == "org.freedesktop.DBus.ObjectManager" and method_name == "GetManagedObjects":
+            objs = {MM_MODEM_PATH: self._iface_dict_variant(MM_MODEM_PATH)} if self.modem_exposed else {}
+            invocation.return_value(GLib.Variant("(a{oa{sa{sv}}})", (objs,)))
+            return
+
+        if interface_name == "org.freedesktop.ModemManager1":
+            if method_name in ("ScanDevices", "SetLogging", "ReportKernelEvent", "InhibitDevice"):
+                invocation.return_value(None)
+                return
+
+        if interface_name == "org.freedesktop.ModemManager1.Modem":
+            if method_name == "Enable":
+                (enable,) = params.unpack()
+                self._enqueue("enable", {"enable": bool(enable)}, invocation)
+                return
+            if method_name == "ListBearers":
+                with self.lock:
+                    bearers = list(self.props[MM_MODEM_PATH][interface_name]["Bearers"][1])
+                invocation.return_value(GLib.Variant("(ao)", (bearers,)))
+                return
+            if method_name == "CreateBearer":
+                (bprops,) = params.unpack()
+                self._enqueue("create_bearer", {"properties": dict(bprops)}, invocation)
+                return
+            if method_name == "DeleteBearer":
+                (bpath,) = params.unpack()
+                self._enqueue("delete_bearer", {"path": str(bpath)}, invocation)
+                return
+            if method_name == "Reset":
+                self._enqueue("reset", {}, invocation)
+                return
+            if method_name == "SetPowerState":
+                (pstate,) = params.unpack()
+                self._enqueue("set_power", {"state": int(pstate)}, invocation)
+                return
+            if method_name == "SetCurrentModes":
+                (modes,) = params.unpack()
+                self._enqueue("set_modes", {"allowed": int(modes[0]), "preferred": int(modes[1])}, invocation)
+                return
+            if method_name == "GetCellInfo":
+                invocation.return_value(GLib.Variant("(aa{sv})", ([],)))
+                return
+            invocation.return_dbus_error(
+                "org.freedesktop.ModemManager1.Error.Core.Unsupported",
+                f"Unsupported method {interface_name}.{method_name}",
+            )
+            return
+
+        if interface_name == "org.freedesktop.ModemManager1.Modem.Modem3gpp":
+            if method_name == "Register":
+                (op_id,) = params.unpack()
+                self._enqueue("register", {"operator_id": str(op_id)}, invocation)
+                return
+            if method_name == "Scan":
+                self._enqueue("scan", {}, invocation)
+                return
+            if method_name in ("SetEpsUeModeOperation", "SetInitialEpsBearerSettings", "SetNr5gRegistrationSettings", "SetPacketServiceState"):
+                invocation.return_value(None)
+                return
+            invocation.return_dbus_error(
+                "org.freedesktop.ModemManager1.Error.Core.Unsupported",
+                f"Unsupported method {interface_name}.{method_name}",
+            )
+            return
+
+        if interface_name == "org.freedesktop.ModemManager1.Modem.Signal":
+            if method_name == "Setup":
+                (rate,) = params.unpack()
+                self.update_props(path, interface_name, {"Rate": ("u", int(rate))})
+                invocation.return_value(None)
+                return
+            if method_name == "SetupThresholds":
+                invocation.return_value(None)
+                return
+
+        if interface_name == "org.freedesktop.ModemManager1.Modem.Simple":
+            if method_name == "Connect":
+                (cprops,) = params.unpack()
+                self._enqueue("connect", {"properties": dict(cprops)}, invocation)
+                return
+            if method_name == "Disconnect":
+                (bpath,) = params.unpack()
+                self._enqueue("disconnect", {"path": str(bpath)}, invocation)
+                return
+            if method_name == "GetStatus":
+                with self.lock:
+                    m = self.props[MM_MODEM_PATH]["org.freedesktop.ModemManager1.Modem"]
+                    g = self.props[MM_MODEM_PATH]["org.freedesktop.ModemManager1.Modem.Modem3gpp"]
+                    status = {
+                        "state": GLib.Variant("u", max(0, int(m["State"][1]))),
+                        "signal-quality": GLib.Variant("(ub)", m["SignalQuality"][1]),
+                        "access-technologies": GLib.Variant("u", int(m["AccessTechnologies"][1])),
+                        "m3gpp-registration-state": GLib.Variant("u", int(g["RegistrationState"][1])),
+                        "m3gpp-operator-code": GLib.Variant("s", str(g["OperatorCode"][1])),
+                        "m3gpp-operator-name": GLib.Variant("s", str(g["OperatorName"][1])),
+                    }
+                invocation.return_value(GLib.Variant("(a{sv})", (status,)))
+                return
+
+        if interface_name == "org.freedesktop.ModemManager1.Bearer":
+            if method_name == "Connect":
+                self._enqueue("connect", {"properties": {}}, invocation)
+                return
+            if method_name == "Disconnect":
+                self._enqueue("disconnect", {"path": path}, invocation)
+                return
+
+        invocation.return_dbus_error(
+            "org.freedesktop.ModemManager1.Error.Core.Unsupported",
+            f"Unsupported method {interface_name}.{method_name}",
+        )
+
+
 class ModemDaemon:
-    def __init__(self, cfg: dict[str, object], no_net: bool = False, verbose: bool = False) -> None:
+    def __init__(
+        self,
+        cfg: dict[str, object],
+        no_net: bool = False,
+        verbose: bool = False,
+        enable_mm_dbus: bool = True,
+    ) -> None:
         self.cfg = cfg
         self.no_net = no_net
         self.verbose = verbose
+        self.enable_mm_dbus = enable_mm_dbus
         self.modem_sys = str(cfg["modem_sys"])
         self.runtime_dir = str(cfg["runtime_dir"])
         self.status_file = os.path.join(self.runtime_dir, "status.json")
         self.nv_run = os.path.join(self.runtime_dir, "nv_run.bin")
         self.stop_requested = False
         self.net = NetConfigurator(cfg)
+        self.mm: MM1DBusBridge | None = None
+        self.mm_manages_net = False
+        self.user_disabled = False
+        self.bearer_created = False
+        self.bearer_connected = False
+        self.bearer_apn = str(cfg["apn"])
+        self.bearer_ip_type = MM_IP_FAMILY_IPV4V6
         self.rfs_fd: int | None = None
         self.ipc_fds: dict[int, int] = {}
         self.rfs: RfsResponder | None = None
@@ -785,6 +1863,11 @@ class ModemDaemon:
         self.seqs = {0: 0, 1: 0}
         self.sim_ch: int | None = None
         self.serving: dict[str, object] = {}
+        self.edge_flag = 0
+        self.operator_name = ""
+        self.me_version: dict[str, str] = {}
+        self.icon_info: dict[str, int] = {}
+        self.rssi_info: dict[str, int] = {}
         self.ip_cfg: dict[str, object] | None = None
         self.call_state: int | None = None
         self.qci: int | None = None
@@ -792,6 +1875,8 @@ class ModemDaemon:
         self.base_reset_req: int | None = None
         self.active_mode: str | None = None
         self.last_status_write = 0.0
+        self.last_signal_poll = 0.0
+        self.last_scan_results: list[dict[str, object]] = []
         self.net_configured = False
         self.reactivate_attempts = 0
         self.next_reactivate = 0.0
@@ -806,20 +1891,32 @@ class ModemDaemon:
             return
         self.last_status_write = now
         os.makedirs(self.runtime_dir, mode=0o755, exist_ok=True)
+        pct = compute_signal_pct(self.rssi_info, self.icon_info)
         payload = {
             "updated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "state": self.state,
             "mode": self.active_mode or self.cfg["mode"],
-            "apn": self.cfg["apn"],
+            "apn": self.bearer_apn,
             "sim_ch": self.sim_ch,
             "rat": self.serving.get("rat"),
             "reg": self.serving.get("reg"),
             "plmn": self.serving.get("plmn"),
+            "operator": self.operator_name or self.serving.get("plmn") or "",
+            "signal_pct": pct,
+            "signal_bars": self.icon_info.get("bars"),
+            "rssi_dbm": self.rssi_info.get("rssi_dbm"),
+            "rsrp_dbm": self.rssi_info.get("rsrp_dbm"),
             "has_ipv4": bool(self.ip_cfg and self.ip_cfg.get("ip4")),
+            "has_ipv6": bool(self.ip_cfg and self.ip_cfg.get("ip6")),
             "dns_count": len(self.ip_cfg["dns"]) if self.ip_cfg else 0,
+            "dns6_count": len(self.ip_cfg["dns6"]) if self.ip_cfg else 0,
+            "mtu": int(self.ip_cfg["mtu"]) if self.ip_cfg and self.ip_cfg.get("mtu") else 1500,
             "call_state": self.call_state,
             "qci": self.qci,
-            "net_backend": self.net.active_backend,
+            "net_backend": "mm-nm" if self.mm_manages_net else self.net.active_backend,
+            "mm_dbus": bool(self.mm and self.mm.active),
+            "mm_state": self.mm.modem_state if (self.mm and self.mm.active) else None,
+            "bearer_connected": self.bearer_connected,
             "rfs_counts": {hex(k): v for k, v in self.rfs.counts.items()} if self.rfs else {},
             "rfs_resyncs": self.rfs.total_resyncs() if self.rfs else 0,
         }
@@ -829,6 +1926,125 @@ class ModemDaemon:
             fh.write("\n")
         os.chmod(tmp, 0o644)
         os.replace(tmp, self.status_file)
+
+    def _effective_mm_state(self) -> int:
+        if self.user_disabled:
+            return MM_STATE_DISABLED
+        if self.sim_ch is None:
+            return MM_STATE_INITIALIZING
+        if self.bearer_connected:
+            return MM_STATE_CONNECTED
+        if self._is_registered(require_lte=False):
+            return MM_STATE_REGISTERED
+        if self.state in ("attaching_lte", "attaching_gsm", "searching"):
+            return MM_STATE_SEARCHING
+        return MM_STATE_ENABLED
+
+    def _sync_mm_state(self, state_override: int | None = None, reason: int = MM_REASON_UNKNOWN) -> None:
+        if not self.mm or not self.mm.active:
+            return
+        plmn = str(self.serving.get("plmn") or "")
+        if plmn == "000000":
+            plmn = ""
+        op_name = self.operator_name or plmn
+        rat = self.serving.get("rat")
+        reg = self.serving.get("reg")
+        pct = compute_signal_pct(self.rssi_info, self.icon_info)
+        has_sig = bool("pct" in self.rssi_info or "bars" in self.icon_info)
+        act = rat_to_mm_access_tech(int(rat) if isinstance(rat, int) else None, self.edge_flag)
+        mm_reg = reg_to_mm_3gpp_reg(int(reg) if isinstance(reg, int) else None)
+        if self.user_disabled:
+            mm_reg = MM_REG_IDLE
+            ps_state = MM_PS_DETACHED
+        else:
+            ps_state = MM_PS_ATTACHED if self._is_registered(require_lte=False) else MM_PS_DETACHED
+
+        sim_path = MM_SIM_PATH if self.sim_ch is not None else "/"
+        sim_slots = [MM_SIM_PATH] if self.sim_ch is not None else []
+        bearers = [MM_BEARER_PATH] if (self.bearer_created or self.bearer_connected) else []
+        modem_updates: dict[str, tuple[str, object]] = {
+            "Sim": ("o", sim_path),
+            "SimSlots": ("ao", sim_slots),
+            "Bearers": ("ao", bearers),
+            "AccessTechnologies": ("u", act),
+            "SignalQuality": ("(ub)", (pct, has_sig)),
+            "PowerState": ("u", MM_POWER_LOW if self.user_disabled else MM_POWER_ON),
+        }
+        mode_pref = str(self.cfg["mode"])
+        if mode_pref == "lte":
+            cur_modes = (MM_MODE_4G, 0)
+        elif mode_pref == "gsm":
+            cur_modes = (MM_MODE_2G | MM_MODE_3G, 0)
+        else:
+            cur_modes = (MM_MODE_2G | MM_MODE_3G | MM_MODE_4G, MM_MODE_4G)
+        modem_updates["CurrentModes"] = ("(uu)", cur_modes)
+        if self.me_version.get("sw"):
+            modem_updates["Revision"] = ("s", self.me_version["sw"])
+        if self.me_version.get("hw"):
+            modem_updates["HardwareRevision"] = ("s", self.me_version["hw"])
+        self.mm.update_props(MM_MODEM_PATH, "org.freedesktop.ModemManager1.Modem", modem_updates)
+
+        self.mm.update_props(
+            MM_MODEM_PATH,
+            "org.freedesktop.ModemManager1.Modem.Modem3gpp",
+            {
+                "RegistrationState": ("u", mm_reg),
+                "OperatorCode": ("s", plmn),
+                "OperatorName": ("s", op_name),
+                "PacketServiceState": ("u", ps_state),
+                "InitialEpsBearerSettings": ("a{sv}", {"apn": ("s", self.bearer_apn)}),
+            },
+        )
+
+        lte_sig: dict[str, tuple[str, object]] = {}
+        gsm_sig: dict[str, tuple[str, object]] = {}
+        umts_sig: dict[str, tuple[str, object]] = {}
+        if rat == RAT_LTE:
+            if "rssi_dbm" in self.rssi_info:
+                lte_sig["rssi"] = ("d", float(self.rssi_info["rssi_dbm"]))
+            if "rsrp_dbm" in self.rssi_info:
+                lte_sig["rsrp"] = ("d", float(self.rssi_info["rsrp_dbm"]))
+        elif rat in (4, 5, 6, 7, 8, 9, 10):
+            if "rssi_dbm" in self.rssi_info:
+                umts_sig["rssi"] = ("d", float(self.rssi_info["rssi_dbm"]))
+        elif "rssi_dbm" in self.rssi_info:
+            gsm_sig["rssi"] = ("d", float(self.rssi_info["rssi_dbm"]))
+        self.mm.update_props(
+            MM_MODEM_PATH,
+            "org.freedesktop.ModemManager1.Modem.Signal",
+            {
+                "Lte": ("a{sv}", lte_sig),
+                "Gsm": ("a{sv}", gsm_sig),
+                "Umts": ("a{sv}", umts_sig),
+            },
+        )
+
+        if self.sim_ch is not None:
+            self.mm.update_props(
+                MM_SIM_PATH,
+                "org.freedesktop.ModemManager1.Sim",
+                {
+                    "Active": ("b", True),
+                    "OperatorIdentifier": ("s", plmn if mm_reg == MM_REG_HOME else ""),
+                    "OperatorName": ("s", op_name),
+                },
+            )
+
+        ip4_cfg = build_bearer_ip4_config(self.ip_cfg) if self.bearer_connected else {"method": ("u", MM_IP_METHOD_UNKNOWN)}
+        ip6_cfg = build_bearer_ip6_config(self.ip_cfg) if self.bearer_connected else {"method": ("u", MM_IP_METHOD_UNKNOWN)}
+        self.mm.update_props(
+            MM_BEARER_PATH,
+            "org.freedesktop.ModemManager1.Bearer",
+            {
+                "Connected": ("b", self.bearer_connected),
+                "Ip4Config": ("a{sv}", ip4_cfg),
+                "Ip6Config": ("a{sv}", ip6_cfg),
+                "Properties": ("a{sv}", {"apn": ("s", self.bearer_apn), "ip-type": ("u", self.bearer_ip_type)}),
+            },
+        )
+
+        target_state = self._effective_mm_state() if state_override is None else state_override
+        self.mm.set_modem_state(target_state, reason)
 
     def _sys(self, name: str) -> str:
         return os.path.join(self.modem_sys, name)
@@ -979,6 +2195,56 @@ class ModemDaemon:
             cur = (sv.get("reg"), sv.get("rat"), sv.get("plmn"))
             if cur != prev:
                 log(f"SERVING reg={sv['reg']} rat={sv['rat']} plmn={sv['plmn']}")
+                self._sync_mm_state()
+            return
+
+        if (mc, sc) == (0x08, 0x05) and len(pay) >= 4:
+            self.edge_flag = 1 if pay[3] else 0
+            return
+
+        if (mc, sc) == (0x08, 0x0C):
+            name = parse_net_identity(pay)
+            if name and name != self.operator_name:
+                self.operator_name = name
+                log(f"NET_IDENTITY operator={name!r}")
+                self._sync_mm_state()
+            return
+
+        if (mc, sc) == (0x08, 0x04) and len(pay) >= 1:
+            cnt = pay[0]
+            results: list[dict[str, object]] = []
+            for i in range(cnt):
+                off = 1 + i * 10
+                if off + 10 <= len(pay):
+                    st = pay[off]
+                    plmn = pay[off + 1:off + 7].decode("ascii", "ignore").rstrip("\x00#")
+                    act = pay[off + 7]
+                    results.append({"status": st, "plmn": plmn, "act": act})
+            self.last_scan_results = results
+            return
+
+        if (mc, sc) == (0x07, 0x01):
+            info = parse_icon_info(pay)
+            if info:
+                self.icon_info.update(info)
+                self._sync_mm_state()
+            return
+
+        if (mc, sc) == (0x07, 0x06):
+            rat = self.serving.get("rat")
+            info = parse_rssi_info(pay, int(rat) if isinstance(rat, int) else None)
+            if info:
+                if "pct" in info or not self.rssi_info:
+                    self.rssi_info.update(info)
+                    self._sync_mm_state()
+            return
+
+        if (mc, sc) == (0x0A, 0x01):
+            ver = parse_me_version(pay)
+            if ver:
+                self.me_version.update(ver)
+                log(f"ME_VERSION sw={ver.get('sw', '')!r} hw={ver.get('hw', '')!r}")
+                self._sync_mm_state()
             return
 
         if (mc, sc) == (0x0D, 0x09):
@@ -987,7 +2253,8 @@ class ModemDaemon:
                 self.ip_cfg = cfg
                 log(
                     f"IP_CFG cid={cfg['cid']} field={cfg['field']:#06x} "
-                    f"has_v4={bool(cfg['ip4'])} dns_count={len(cfg['dns'])}"
+                    f"has_v4={bool(cfg['ip4'])} has_v6={bool(cfg['ip6'])} "
+                    f"dns4={len(cfg['dns'])} dns6={len(cfg['dns6'])} mtu={cfg['mtu']}"
                 )
             return
 
@@ -1020,7 +2287,7 @@ class ModemDaemon:
             for frame in deframer.feed(data):
                 self._handle_ipc_frame(idx, frame)
 
-    def pump(self, wait_s: float) -> None:
+    def pump(self, wait_s: float, dispatch_mm: bool = False) -> None:
         deadline = time.monotonic() + wait_s
         while not self.stop_requested:
             rem = deadline - time.monotonic()
@@ -1034,6 +2301,9 @@ class ModemDaemon:
             for idx, fd in self.ipc_fds.items():
                 fds.append(fd)
                 fd_map[fd] = ("ipc", idx)
+            if dispatch_mm and self.mm is not None and self.mm.active:
+                fds.append(self.mm.wake_r)
+                fd_map[self.mm.wake_r] = ("mm", 0)
             if not fds:
                 time.sleep(min(0.1, rem))
                 continue
@@ -1042,8 +2312,10 @@ class ModemDaemon:
                 kind, idx = fd_map[fd]
                 if kind == "rfs":
                     self._handle_rfs_readable()
-                else:
+                elif kind == "ipc":
                     self._handle_ipc_readable(idx)
+                elif kind == "mm":
+                    self._drain_mm_commands()
 
     def tx_ipc(self, mc: int, sc: int, tp: int, payload: bytes = b"", wait_s: float = 1.0) -> None:
         assert self.sim_ch is not None
@@ -1062,22 +2334,299 @@ class ModemDaemon:
             return False
         return True
 
-    def _activate_pdp(self, settle_s: float) -> bool:
+    def _proto_for_ip_type(self, is_lte: bool, ip_type: int) -> int:
+        if not is_lte:
+            if ip_type == MM_IP_FAMILY_IPV6:
+                return 5
+            if ip_type == MM_IP_FAMILY_IPV4V6:
+                return 6
+            return 2
+        if ip_type == MM_IP_FAMILY_IPV4:
+            return 2
+        if ip_type == MM_IP_FAMILY_IPV6:
+            return 5
+        return 6
+
+    def _activate_pdp(self, settle_s: float, apn: str | None = None, ip_type: int | None = None) -> bool:
         cid = int(self.cfg["cid"])
-        apn_b = str(self.cfg["apn"]).encode("ascii")
-        self.ip_cfg = None
-        self.tx_ipc(0x0D, 0x01, 3, define_pdp_payload(cid, 2, apn_b), 1.5)
-        if settle_s > 0:
-            self.pump(settle_s)
-        if self.stop_requested:
-            return False
-        self.tx_ipc(0x0D, 0x04, 3, set_pdp_activate_payload(cid, 1), 1.0)
-        dl = time.monotonic() + float(self.cfg["ip_wait"])
-        while not self.stop_requested and time.monotonic() < dl:
-            if self.ip_cfg and self.ip_cfg.get("ip4"):
+        use_apn = validate_apn(apn) if apn else self.bearer_apn
+        self.bearer_apn = use_apn
+        use_ip_type = self.bearer_ip_type if ip_type is None else ip_type
+        is_lte = self.serving.get("rat") == RAT_LTE
+        proto = self._proto_for_ip_type(is_lte, use_ip_type)
+        apn_b = use_apn.encode("ascii")
+
+        def attempt(p_val: int) -> bool:
+            self.ip_cfg = None
+            self.call_state = None
+            self.tx_ipc(0x0D, 0x01, 3, define_pdp_payload(cid, p_val, apn_b), 1.5)
+            if settle_s > 0:
+                self.pump(settle_s)
+            if self.stop_requested:
+                return False
+            self.tx_ipc(0x0D, 0x04, 3, set_pdp_activate_payload(cid, 1), 1.0)
+            dl = time.monotonic() + float(self.cfg["ip_wait"])
+            while not self.stop_requested and time.monotonic() < dl:
+                if self.ip_cfg and (self.ip_cfg.get("ip4") or self.ip_cfg.get("ip6")):
+                    return True
+                if self.call_state == 3:
+                    return False
+                self.pump(0.5)
+            return bool(self.ip_cfg and (self.ip_cfg.get("ip4") or self.ip_cfg.get("ip6")))
+
+        if attempt(proto):
+            self.bearer_ip_type = use_ip_type
+            return True
+        if proto != 2 and not self.stop_requested:
+            log(f"PDP proto={proto} failed; retrying IPv4 (proto=2)")
+            if attempt(2):
+                self.bearer_ip_type = MM_IP_FAMILY_IPV4
                 return True
-            self.pump(0.5)
-        return bool(self.ip_cfg and self.ip_cfg.get("ip4"))
+        return False
+
+    def _deactivate_pdp(self) -> None:
+        cid = int(self.cfg["cid"])
+        if self.sim_ch is None or self.sim_ch not in self.ipc_fds:
+            self.ip_cfg = None
+            self.call_state = 3
+            return
+        self.tx_ipc(0x0D, 0x04, 3, set_pdp_activate_payload(cid, 0), 0.5)
+        dl = time.monotonic() + 3.0
+        while not self.stop_requested and time.monotonic() < dl:
+            if self.call_state in (0, 3):
+                break
+            self.pump(0.25)
+        self.ip_cfg = None
+        self.call_state = 3
+
+    def _register_network(self) -> bool:
+        mode = str(self.cfg["mode"])
+        apn_b = self.bearer_apn.encode("ascii")
+        if mode in ("auto", "lte"):
+            self.active_mode = "lte"
+            self.state = "attaching_lte"
+            self._sync_mm_state(MM_STATE_SEARCHING)
+            self.write_status(force=True)
+            # Request dual-stack IPv4v6 (proto=6) on LTE attach.
+            self.tx_ipc(0x0D, 0x14, 3, lte_attach_payload(apn_b, 6, 1), 1.0)
+            dl = time.monotonic() + float(self.cfg["lte_wait"])
+            while not self.stop_requested and time.monotonic() < dl:
+                if self._is_registered(require_lte=True):
+                    return True
+                self.pump(0.5)
+            log(f"LTE attach did not register within {self.cfg['lte_wait']}s")
+        if not self.stop_requested and mode in ("auto", "gsm"):
+            if mode == "auto":
+                log("falling back to GSM/UMTS registration")
+            self.active_mode = "gsm"
+            self.state = "attaching_gsm"
+            self._sync_mm_state(MM_STATE_SEARCHING)
+            self.write_status(force=True)
+            dl = time.monotonic() + float(self.cfg["reg_wait"])
+            while not self.stop_requested and time.monotonic() < dl:
+                if self._is_registered(require_lte=False):
+                    return True
+                self.pump(0.5)
+            log(f"GSM/UMTS did not register within {self.cfg['reg_wait']}s")
+        return False
+
+    def _query_modem_info(self) -> None:
+        if self.sim_ch is None or self.sim_ch not in self.ipc_fds:
+            return
+        self.tx_ipc(0x0A, 0x01, 2, b"\xff", 0.5)
+        self.tx_ipc(0x07, 0x01, 2, b"\xff", 0.5)
+        self.tx_ipc(0x07, 0x06, 2, b"", 0.5)
+        self.tx_ipc(0x08, 0x03, 2, b"", 0.5)
+        self.last_signal_poll = time.monotonic()
+
+    def _drain_mm_commands(self) -> None:
+        assert self.mm is not None
+        try:
+            while os.read(self.mm.wake_r, 256):
+                pass
+        except BlockingIOError:
+            pass
+        while not self.stop_requested:
+            try:
+                cmd, args, inv = self.mm.cmd_q.get_nowait()
+            except queue.Empty:
+                break
+            self._handle_mm_cmd(cmd, args, inv)
+
+    def _handle_mm_cmd(self, cmd: str, args: dict[str, object], inv) -> None:
+        assert self.mm is not None
+        log(f"MM1 cmd={cmd}")
+        try:
+            if cmd == "create_bearer":
+                bprops = dict(args.get("properties") or {})
+                if bprops.get("apn"):
+                    self.bearer_apn = validate_apn(str(bprops["apn"]))
+                self.bearer_created = True
+                self._sync_mm_state()
+                self.mm.finish_call(inv, "(o)", (MM_BEARER_PATH,))
+                return
+
+            if cmd == "delete_bearer":
+                if self.bearer_connected:
+                    self._deactivate_pdp()
+                    self.bearer_connected = False
+                    self.net_configured = False
+                self.bearer_created = False
+                self._sync_mm_state(reason=MM_REASON_USER_REQUESTED)
+                self.mm.finish_call(inv)
+                return
+
+            if cmd == "enable":
+                en = bool(args.get("enable"))
+                if not en:
+                    if self.bearer_connected:
+                        self._deactivate_pdp()
+                        self.bearer_connected = False
+                        self.net_configured = False
+                        if not self.mm_manages_net and not self.no_net:
+                            self.net.teardown()
+                    self.user_disabled = True
+                    self.state = "disabled"
+                    self._sync_mm_state(MM_STATE_DISABLED, MM_REASON_USER_REQUESTED)
+                    self.write_status(force=True)
+                    self.mm.finish_call(inv)
+                    return
+                self.user_disabled = False
+                if not self._is_registered(require_lte=False):
+                    self._register_network()
+                self.state = "registered" if self._is_registered(require_lte=False) else "enabled"
+                self._sync_mm_state(reason=MM_REASON_USER_REQUESTED)
+                self.write_status(force=True)
+                self.mm.finish_call(inv)
+                return
+
+            if cmd == "set_power":
+                pstate = int(args.get("state", MM_POWER_ON))
+                if pstate in (MM_POWER_OFF, MM_POWER_LOW):
+                    self._handle_mm_cmd("enable", {"enable": False}, inv)
+                else:
+                    self._handle_mm_cmd("enable", {"enable": True}, inv)
+                return
+
+            if cmd == "set_modes":
+                allowed = int(args.get("allowed", 0))
+                if allowed == MM_MODE_4G:
+                    self.cfg["mode"] = "lte"
+                elif allowed and not (allowed & MM_MODE_4G):
+                    self.cfg["mode"] = "gsm"
+                else:
+                    self.cfg["mode"] = "auto"
+                self._sync_mm_state()
+                self.mm.finish_call(inv)
+                return
+
+            if cmd == "register":
+                if not self.user_disabled and not self._is_registered(require_lte=False):
+                    self._register_network()
+                self._sync_mm_state()
+                self.mm.finish_call(inv)
+                return
+
+            if cmd == "scan":
+                self.last_scan_results = []
+                if self.sim_ch is not None:
+                    self.tx_ipc(0x08, 0x04, 2, b"", 8.0)
+                out = []
+                for e in self.last_scan_results:
+                    out.append({
+                        "status": self.mm.GLib.Variant("u", 2 if e["status"] == 3 else (1 if e["status"] == 2 else 3)),
+                        "operator-code": self.mm.GLib.Variant("s", str(e["plmn"])),
+                        "operator-long": self.mm.GLib.Variant("s", self.operator_name if e["plmn"] == self.serving.get("plmn") and self.operator_name else str(e["plmn"])),
+                        "access-technology": self.mm.GLib.Variant("u", MM_ACT_LTE if e["act"] in (7, 8) else MM_ACT_GSM),
+                    })
+                self.mm.finish_call(inv, "(aa{sv})", (out,))
+                return
+
+            if cmd == "connect":
+                if self.user_disabled:
+                    self.mm.finish_call(inv, error=("org.freedesktop.ModemManager1.Error.Core.WrongState", "Modem disabled"))
+                    return
+                cprops = dict(args.get("properties") or {})
+                req_apn = None
+                if cprops.get("apn"):
+                    req_apn = validate_apn(str(cprops["apn"]))
+                req_ip_type = None
+                if "ip-type" in cprops:
+                    raw_it = int(cprops["ip-type"])
+                    if raw_it in (MM_IP_FAMILY_IPV4, MM_IP_FAMILY_IPV6, MM_IP_FAMILY_IPV4V6):
+                        req_ip_type = raw_it
+                self.bearer_created = True
+                if (
+                    self.bearer_connected
+                    and self.ip_cfg
+                    and (self.ip_cfg.get("ip4") or self.ip_cfg.get("ip6"))
+                    and (req_apn is None or req_apn == self.bearer_apn)
+                ):
+                    self._sync_mm_state(MM_STATE_CONNECTED, MM_REASON_USER_REQUESTED)
+                    self.mm.finish_call(inv, "(o)", (MM_BEARER_PATH,)) if inv.get_interface_name().endswith(".Simple") else self.mm.finish_call(inv)
+                    return
+                self._sync_mm_state(MM_STATE_CONNECTING, MM_REASON_USER_REQUESTED)
+                if not self._is_registered(require_lte=False):
+                    if not self._register_network():
+                        self._sync_mm_state(reason=MM_REASON_FAILURE)
+                        self.mm.finish_call(inv, error=("org.freedesktop.ModemManager1.Error.MobileEquipment.NoNetwork", "Not registered"))
+                        return
+                is_lte = self.serving.get("rat") == RAT_LTE
+                if not is_lte:
+                    self.tx_ipc(0x0D, 0x03, 3, b"\x01\x00\x00", 1.5)
+                if not self._activate_pdp(settle_s=0.0 if is_lte else 2.0, apn=req_apn, ip_type=req_ip_type):
+                    self.mm.update_props(
+                        MM_BEARER_PATH,
+                        "org.freedesktop.ModemManager1.Bearer",
+                        {"ConnectionError": ("(ss)", ("org.freedesktop.ModemManager1.Error.Core.Failed", "PDP activation failed"))},
+                    )
+                    self._sync_mm_state(reason=MM_REASON_FAILURE)
+                    self.mm.finish_call(inv, error=("org.freedesktop.ModemManager1.Error.Core.Failed", "PDP activation failed"))
+                    return
+                self.bearer_connected = True
+                self.net_configured = True
+                self.reactivate_attempts = 0
+                if not self.mm_manages_net:
+                    self._apply_network()
+                self.state = "connected"
+                self.mm.update_props(
+                    MM_BEARER_PATH,
+                    "org.freedesktop.ModemManager1.Bearer",
+                    {"ConnectionError": ("(ss)", ("", ""))},
+                )
+                self._sync_mm_state(MM_STATE_CONNECTED, MM_REASON_USER_REQUESTED)
+                self.write_status(force=True)
+                if inv.get_interface_name().endswith(".Simple"):
+                    self.mm.finish_call(inv, "(o)", (MM_BEARER_PATH,))
+                else:
+                    self.mm.finish_call(inv)
+                return
+
+            if cmd == "disconnect":
+                if self.bearer_connected:
+                    self._sync_mm_state(MM_STATE_DISCONNECTING, MM_REASON_USER_REQUESTED)
+                    self._deactivate_pdp()
+                    self.bearer_connected = False
+                    self.net_configured = False
+                    if not self.mm_manages_net and not self.no_net:
+                        self.net.teardown()
+                self.state = "registered" if self._is_registered(require_lte=False) else "enabled"
+                self._sync_mm_state(reason=MM_REASON_USER_REQUESTED)
+                self.write_status(force=True)
+                self.mm.finish_call(inv)
+                return
+
+            if cmd == "reset":
+                self.mm.finish_call(inv)
+                log("MM1 Reset requested; exiting for systemd restart")
+                self.stop_requested = True
+                return
+
+            self.mm.finish_call(inv, error=("org.freedesktop.ModemManager1.Error.Core.Unsupported", f"Unknown cmd {cmd}"))
+        except Exception as exc:
+            log(f"MM1 cmd={cmd} error: {exc}")
+            self._sync_mm_state(reason=MM_REASON_FAILURE)
+            self.mm.finish_call(inv, error=("org.freedesktop.ModemManager1.Error.Core.Failed", str(exc)))
 
     def _try_lte(self) -> bool:
         self.active_mode = "lte"
@@ -1135,6 +2684,15 @@ class ModemDaemon:
         signal.signal(signal.SIGINT, self.request_stop)
 
         try:
+            if self.enable_mm_dbus:
+                self.mm = MM1DBusBridge(self)
+                if self.mm.start():
+                    if str(self.cfg["net_backend"]) == "auto" and self.net._nm_running():
+                        self.mm_manages_net = True
+                        log("NetworkManager detected; bearer lifecycle delegated via MM1 D-Bus")
+                else:
+                    self.mm = None
+
             self.boot_cp()
             if self.stop_requested:
                 return 0
@@ -1149,68 +2707,114 @@ class ModemDaemon:
             if self.sim_ch is None:
                 raise TimeoutError("SIM INIT_DONE timeout")
 
-            mode = str(self.cfg["mode"])
-            connected = False
-            if mode in ("auto", "lte"):
-                connected = self._try_lte()
-            if not connected and not self.stop_requested and mode in ("auto", "gsm"):
-                if mode == "auto":
-                    log("falling back to GSM/UMTS registration")
-                connected = self._try_gsm()
-            if self.stop_requested:
-                return 0
-            if not connected:
-                raise RuntimeError("failed to register and obtain IP_CFG")
+            self._sync_mm_state(MM_STATE_ENABLED)
+            self._query_modem_info()
 
-            self._apply_network()
-            self.state = "connected"
-            self.write_status(force=True)
+            if self.mm_manages_net:
+                reg_ok = self._register_network()
+                if self.stop_requested:
+                    return 0
+                self._query_modem_info()
+                self.state = "registered" if reg_ok else "enabled"
+                self._sync_mm_state()
+                if self.mm is not None:
+                    self.mm.expose_modem()
+                self.write_status(force=True)
+                if not reg_ok:
+                    log("warning: not registered yet; staying up on MM1 D-Bus")
+            else:
+                mode = str(self.cfg["mode"])
+                connected = False
+                if mode in ("auto", "lte"):
+                    connected = self._try_lte()
+                if not connected and not self.stop_requested and mode in ("auto", "gsm"):
+                    if mode == "auto":
+                        log("falling back to GSM/UMTS registration")
+                    connected = self._try_gsm()
+                if self.stop_requested:
+                    return 0
+                if not connected:
+                    raise RuntimeError("failed to register and obtain IP_CFG")
+
+                self._query_modem_info()
+                self.bearer_created = True
+                self.bearer_connected = True
+                self._apply_network()
+                self.state = "connected"
+                self._sync_mm_state(MM_STATE_CONNECTED)
+                if self.mm is not None:
+                    self.mm.expose_modem()
+                self.write_status(force=True)
 
             last_health = time.monotonic()
-            last_ip_seen = self.ip_cfg.get("ip4") if self.ip_cfg else None
+            last_ip_seen = (
+                (self.ip_cfg.get("ip4"), self.ip_cfg.get("ip6")) if self.ip_cfg else (None, None)
+            )
             while not self.stop_requested:
-                self.pump(1.0)
+                self.pump(1.0, dispatch_mm=True)
                 if self.stop_requested:
                     break
                 now = time.monotonic()
 
                 # Apply updated IP configuration if the CP renews it.
-                cur_ip = self.ip_cfg.get("ip4") if self.ip_cfg else None
-                if cur_ip and cur_ip != last_ip_seen:
-                    log("IP_CFG updated; reapplying network configuration")
-                    self._apply_network()
+                cur_ip = (
+                    (self.ip_cfg.get("ip4"), self.ip_cfg.get("ip6")) if self.ip_cfg else (None, None)
+                )
+                if any(cur_ip) and cur_ip != last_ip_seen and self.bearer_connected:
+                    log("IP_CFG updated; refreshing network/bearer configuration")
+                    if not self.mm_manages_net:
+                        self._apply_network()
                     last_ip_seen = cur_ip
                     self.state = "connected"
                     self.reactivate_attempts = 0
+                    self._sync_mm_state(MM_STATE_CONNECTED)
                     self.write_status(force=True)
 
                 # Monitor DNS fallback if NetworkManager rewrote resolv.conf.
-                if not self.no_net and self.ip_cfg and self.net.active_backend == "ip":
+                if not self.mm_manages_net and not self.no_net and self.ip_cfg and self.net.active_backend == "ip":
                     self.net.ensure_resolv_fallback(list(self.ip_cfg["dns"]))
 
-                # Re-activate PDP if the CP drops the call while still registered.
-                if self.call_state == 0 and self.net_configured:
+                # Re-activate PDP if the CP drops the call while still registered and connected.
+                if self.call_state in (0, 3) and self.bearer_connected and not self.user_disabled:
                     if now >= self.next_reactivate:
                         self.reactivate_attempts += 1
                         if self.reactivate_attempts > MAX_REACTIVATE_RETRIES:
-                            raise RuntimeError("PDP stayed down after max reactivation retries")
-                        backoff = 5.0 * (2 ** (self.reactivate_attempts - 1))
-                        log(f"CALL_STATUS=0; reactivation attempt {self.reactivate_attempts}/{MAX_REACTIVATE_RETRIES}")
-                        self.state = "reconnecting"
-                        self.write_status(force=True)
-                        if self._is_registered(require_lte=False) and self._activate_pdp(settle_s=2.0):
-                            self._apply_network()
-                            last_ip_seen = self.ip_cfg.get("ip4") if self.ip_cfg else None
-                            self.state = "connected"
-                            self.reactivate_attempts = 0
-                            self.write_status(force=True)
+                            if self.mm_manages_net:
+                                log("PDP stayed down; marking bearer disconnected")
+                                self.bearer_connected = False
+                                self.net_configured = False
+                                self.state = "registered" if self._is_registered(require_lte=False) else "enabled"
+                                self._sync_mm_state(reason=MM_REASON_FAILURE)
+                                self.write_status(force=True)
+                            else:
+                                raise RuntimeError("PDP stayed down after max reactivation retries")
                         else:
-                            self.next_reactivate = time.monotonic() + backoff
+                            backoff = 5.0 * (2 ** (self.reactivate_attempts - 1))
+                            log(f"CALL_STATUS={self.call_state}; reactivation attempt {self.reactivate_attempts}/{MAX_REACTIVATE_RETRIES}")
+                            self.state = "reconnecting"
+                            self.write_status(force=True)
+                            if self._is_registered(require_lte=False) and self._activate_pdp(settle_s=2.0):
+                                if not self.mm_manages_net:
+                                    self._apply_network()
+                                last_ip_seen = (
+                                    (self.ip_cfg.get("ip4"), self.ip_cfg.get("ip6")) if self.ip_cfg else (None, None)
+                                )
+                                self.state = "connected"
+                                self.reactivate_attempts = 0
+                                self._sync_mm_state(MM_STATE_CONNECTED)
+                                self.write_status(force=True)
+                            else:
+                                self.next_reactivate = time.monotonic() + backoff
+
+                if now - self.last_signal_poll >= 15.0 and self.sim_ch is not None and not self.user_disabled:
+                    self.last_signal_poll = now
+                    self.tx_ipc(0x07, 0x01, 2, b"\xff", 0.25)
 
                 if now - last_health >= 10.0:
                     last_health = now
                     if not self._check_cp_health():
                         return 1
+                    self._sync_mm_state()
                     self.write_status()
 
             return 0
@@ -1226,7 +2830,13 @@ class ModemDaemon:
             self.cleanup()
 
     def cleanup(self) -> None:
-        if not self.no_net:
+        if self.mm is not None:
+            try:
+                self.mm.stop()
+            except Exception as exc:
+                log(f"MM1 D-Bus teardown error: {exc}")
+            self.mm = None
+        if not self.no_net and not self.mm_manages_net:
             try:
                 self.net.teardown()
             except Exception as exc:
@@ -1261,11 +2871,17 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Persistent p3s s5123ap RFS/SIPC/rmnet daemon")
     ap.add_argument("--config", default=DEFAULT_CONFIG, help="Optional env config file")
     ap.add_argument("--no-net", action="store_true", help="Do not configure rmnet0/routes/DNS")
+    ap.add_argument("--no-mm-dbus", action="store_true", help="Do not export org.freedesktop.ModemManager1 D-Bus")
     ap.add_argument("--verbose", action="store_true", help="Log individual SIPC frames")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
-    daemon = ModemDaemon(cfg, no_net=args.no_net, verbose=args.verbose)
+    daemon = ModemDaemon(
+        cfg,
+        no_net=args.no_net,
+        verbose=args.verbose,
+        enable_mm_dbus=not args.no_mm_dbus,
+    )
     return daemon.run()
 
 

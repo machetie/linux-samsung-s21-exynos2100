@@ -148,11 +148,77 @@ with tempfile.TemporaryDirectory() as td:
     os.symlink(rp, sym)
     check("resolv fallback ignores symlink", not nc.ensure_resolv_fallback(["198.51.100.1"], sym))
 
-# 8. systemd unit sanity
+# 8. Dual-stack IP_CFG and MM1 helpers
+import ipaddress as _ip
+ds_raw = bytearray(160)
+ds_raw[0] = 1
+ds_raw[1:3] = struct.pack("<H", 0x2347)
+ds_raw[3:7] = _ip.IPv4Address("192.0.2.10").packed
+ds_raw[7:11] = _ip.IPv4Address("198.51.100.1").packed
+ds_raw[11:15] = _ip.IPv4Address("203.0.113.2").packed
+ds_raw[35:51] = _ip.IPv6Address("2001:db8::10").packed
+ds_raw[99:115] = _ip.IPv6Address("2001:db8::53").packed
+ds_raw[115:131] = _ip.IPv6Address("2001:db8::54").packed
+ds_raw[152:154] = struct.pack("<H", 1420)
+ds_cfg = mod.parse_ip_cfg(bytes(ds_raw))
+check(
+    "parse_ip_cfg dual-stack IPv4v6 + MTU",
+    ds_cfg
+    and ds_cfg["ip4"] == "192.0.2.10"
+    and ds_cfg["ip6"] == "2001:db8::10"
+    and ds_cfg["dns"] == ["198.51.100.1", "203.0.113.2"]
+    and ds_cfg["dns6"] == ["2001:db8::53", "2001:db8::54"]
+    and ds_cfg["mtu"] == 1420,
+    str(ds_cfg),
+)
+b4 = mod.build_bearer_ip4_config(ds_cfg)
+b6 = mod.build_bearer_ip6_config(ds_cfg)
+b6_empty = mod.build_bearer_ip6_config(None)
+check(
+    "build_bearer_ip4/ip6_config static and empty method=0",
+    b4["method"] == ("u", 2)
+    and b4["address"] == ("s", "192.0.2.10")
+    and b4["mtu"] == ("u", 1420)
+    and b6["method"] == ("u", 2)
+    and b6["address"] == ("s", "2001:db8::10")
+    and b6["prefix"] == ("u", 128)
+    and b6["gateway"] == ("s", "::")
+    and b6["dns1"] == ("s", "2001:db8::53")
+    and b6_empty == {"method": ("u", 0)},
+)
+check("parse_net_identity decodes operator", mod.parse_net_identity(b"\x00\xff\x01\x05\x01o2-de\x00\x00") == "o2-de")
+ver = mod.parse_me_version(b"\x9f" + b"TESTSW".ljust(32, b"\x00") + b"REV0.5".ljust(32, b"\x00"))
+check("parse_me_version extracts sw and hw", ver == {"sw": "TESTSW", "hw": "REV0.5"}, str(ver))
+check("parse_icon_info extracts bars", mod.parse_icon_info(bytes([0xFF, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 4, 0])) == {"bars": 4})
+lte_rssi = mod.parse_rssi_info(bytes([0x68, 0x63, 0x63, 0x07, 0x68]), 33)
+gsm_rssi = mod.parse_rssi_info(bytes([0x4B, 0x13, 0x00, 0x63, 0x00]), 3)
+check(
+    "parse_rssi_info LTE and GSM",
+    lte_rssi.get("rsrp_dbm") == -104 and lte_rssi.get("pct") == 47 and gsm_rssi.get("rssi_dbm") == -75 and gsm_rssi.get("pct") == 61,
+    f"lte={lte_rssi} gsm={gsm_rssi}",
+)
+check(
+    "MM RAT and REG mapping",
+    mod.rat_to_mm_access_tech(33) == mod.MM_ACT_LTE
+    and mod.rat_to_mm_access_tech(3, 1) == mod.MM_ACT_EDGE
+    and mod.rat_to_mm_access_tech(3, 0) == mod.MM_ACT_GPRS
+    and mod.reg_to_mm_3gpp_reg(2) == mod.MM_REG_HOME
+    and mod.reg_to_mm_3gpp_reg(6) == mod.MM_REG_ROAMING
+    and mod.reg_to_mm_3gpp_reg(7) == mod.MM_REG_SEARCHING,
+)
+check(
+    "MM1 D-Bus ObjectManager path uses MM_PATH and defers expose_modem",
+    "(MM_PATH, MM_ROOT_XML)" in open(daemon_path).read()
+    and "if self.modem_exposed else {}" in open(daemon_path).read(),
+)
+
+# 9. systemd unit sanity
 unit_text = open(unit_path).read()
 check(
-    "systemd unit declares Conflicts and Restart=on-failure",
-    "Conflicts=p3s-rfs-serve.service" in unit_text
+    "systemd unit declares Conflicts, Alias, and Restart=on-failure",
+    "Conflicts=p3s-rfs-serve.service ModemManager.service" in unit_text
+    and "Alias=dbus-org.freedesktop.ModemManager1.service" in unit_text
+    and "After=local-fs.target dbus.service NetworkManager.service" in unit_text
     and "Restart=on-failure" in unit_text
     and "ExecStart=/usr/local/sbin/p3s-modemd" in unit_text
     and "WantedBy=multi-user.target" in unit_text,
