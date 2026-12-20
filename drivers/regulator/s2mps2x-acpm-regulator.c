@@ -291,13 +291,18 @@ static const struct s2mps2x_ldo s2mps23_ldos[] = {
 	LDO(33, 0x65, 3),
 };
 
-/* S2MPS24: LDO1S..LDO23S at 0x40..0x56, voltage groups not mapped yet */
+/*
+ * S2MPS24: LDO1S..LDO23S at 0x40..0x56, voltage groups not mapped yet.
+ * BUCK7S (vdd_lldo1s, CTRL 0x2d, OUT1 0x2e) is exposed switch-only so board
+ * DT can keep it always-on without altering its OTP/bootloader voltage.
+ */
 #define LDOS(_n) { .name = "ldo" #_n "s", .reg = 0x3f + (_n), .group = 0 }
 static const struct s2mps2x_ldo s2mps24_ldos[] = {
 	LDOS(1),  LDOS(2),  LDOS(3),  LDOS(4),  LDOS(5),  LDOS(6),
 	LDOS(7),  LDOS(8),  LDOS(9),  LDOS(10), LDOS(11), LDOS(12),
 	LDOS(13), LDOS(14), LDOS(15), LDOS(16), LDOS(17), LDOS(18),
 	LDOS(19), LDOS(20), LDOS(21), LDOS(22), LDOS(23),
+	{ .name = "buck7s", .reg = 0x2d, .group = 0 },
 };
 
 static const struct s2mps2x_variant s2mps23_variant = {

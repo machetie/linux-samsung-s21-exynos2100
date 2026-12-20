@@ -778,6 +778,12 @@
 
 &sub_pmic {
 	regulators {
+		/* Stock p3s r22 keeps vdd_lldo1s (BUCK7S, 1.1 V) always-on; s5123ap RF needs it. */
+		vdd_lldo1s: buck7s {
+			regulator-name = "vdd_lldo1s";
+			regulator-always-on;
+		};
+
 		usb_ldo6s: ldo6s {
 			regulator-name = "vdd33_usb";
 		};
