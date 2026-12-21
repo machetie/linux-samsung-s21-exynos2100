@@ -41,6 +41,11 @@ if grep -q 'libgstreamer1.0-0' "${RESCUE_DIR}/scripts/build-rootfs.sh" \
 else
     bad "build-rootfs.sh missing libgstreamer1.0-0 or libgstreamer-plugins-base1.0-0"
 fi
+if grep -q 'firmware-mediatek' "${RESCUE_DIR}/scripts/build-rootfs.sh"; then
+    ok "build-rootfs.sh includes firmware-mediatek for MT7612U (#257)"
+else
+    bad "build-rootfs.sh missing firmware-mediatek for MT7612U (#257)"
+fi
 if grep -q 'modemmanager' "${RESCUE_DIR}/scripts/build-rootfs.sh" \
    && grep -q 'python3-gi' "${RESCUE_DIR}/scripts/build-rootfs.sh" \
    && grep -q 'gir1.2-glib-2.0' "${RESCUE_DIR}/scripts/build-rootfs.sh" \
@@ -516,6 +521,14 @@ if [ -s "${LOCAL_FW_DIR}/brcmfmac4389-pcie.bin" ] \
     else
         bad "BCM4389 firmware/CLM/NVRAM missing in rootfs despite local inputs in ${LOCAL_FW_DIR}"
     fi
+fi
+if [ -s "${MNT}/lib/firmware/mediatek/mt7662.bin" ] \
+   && [ -s "${MNT}/lib/firmware/mediatek/mt7662_rom_patch.bin" ] \
+   && [ -e "${MNT}/lib/firmware/mt7662.bin" ] \
+   && [ -e "${MNT}/lib/firmware/mt7662_rom_patch.bin" ]; then
+    ok "MediaTek MT7662 firmware (mt7662.bin, mt7662_rom_patch.bin) staged in rootfs via firmware-mediatek (#257)"
+else
+    bad "MediaTek MT7662 firmware missing in rootfs (#257)"
 fi
 if [ -x "${MNT}/usr/sbin/p3s-gpu-init" ] \
    && [ -r "${MNT}/usr/lib/p3s-gpu.sh" ] \
