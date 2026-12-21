@@ -1965,8 +1965,12 @@ class ModemDaemon:
             return MM_STATE_DISABLED
         if self.sim_ch is None:
             return MM_STATE_INITIALIZING
+        if self.state == "disconnecting":
+            return MM_STATE_DISCONNECTING
         if self.bearer_connected:
             return MM_STATE_CONNECTED
+        if self.state == "connecting":
+            return MM_STATE_CONNECTING
         if self._is_registered(require_lte=False):
             return MM_STATE_REGISTERED
         if self.state in ("attaching_lte", "attaching_gsm", "searching"):
@@ -2442,14 +2446,15 @@ class ModemDaemon:
         self.ip_cfg = None
         self.call_state = 3
 
-    def _register_network(self) -> bool:
+    def _register_network(self, set_searching: bool = True) -> bool:
         mode = str(self.cfg["mode"])
         apn_b = self.bearer_apn.encode("ascii")
         if mode in ("auto", "lte"):
             self.active_mode = "lte"
-            self.state = "attaching_lte"
-            self._sync_mm_state(MM_STATE_SEARCHING)
-            self.write_status(force=True)
+            if set_searching:
+                self.state = "attaching_lte"
+                self._sync_mm_state(MM_STATE_SEARCHING)
+                self.write_status(force=True)
             # Request dual-stack IPv4v6 (proto=6) on LTE attach.
             self.tx_ipc(0x0D, 0x14, 3, lte_attach_payload(apn_b, 6, 1), 1.0)
             dl = time.monotonic() + float(self.cfg["lte_wait"])
@@ -2462,9 +2467,10 @@ class ModemDaemon:
             if mode == "auto":
                 log("falling back to GSM/UMTS registration")
             self.active_mode = "gsm"
-            self.state = "attaching_gsm"
-            self._sync_mm_state(MM_STATE_SEARCHING)
-            self.write_status(force=True)
+            if set_searching:
+                self.state = "attaching_gsm"
+                self._sync_mm_state(MM_STATE_SEARCHING)
+                self.write_status(force=True)
             dl = time.monotonic() + float(self.cfg["reg_wait"])
             while not self.stop_requested and time.monotonic() < dl:
                 if self._is_registered(require_lte=False):
@@ -2611,9 +2617,11 @@ class ModemDaemon:
                     self._sync_mm_state(MM_STATE_CONNECTED, MM_REASON_USER_REQUESTED)
                     self.mm.finish_call(inv, "(o)", (MM_BEARER_PATH,)) if inv.get_interface_name().endswith(".Simple") else self.mm.finish_call(inv)
                     return
+                self.state = "connecting"
                 self._sync_mm_state(MM_STATE_CONNECTING, MM_REASON_USER_REQUESTED)
                 if not self._is_registered(require_lte=False):
-                    if not self._register_network():
+                    if not self._register_network(set_searching=False):
+                        self.state = "registered" if self._is_registered(require_lte=False) else "enabled"
                         self._sync_mm_state(reason=MM_REASON_FAILURE)
                         self.mm.finish_call(inv, error=("org.freedesktop.ModemManager1.Error.MobileEquipment.NoNetwork", "Not registered"))
                         return
@@ -2621,6 +2629,7 @@ class ModemDaemon:
                 if not is_lte:
                     self.tx_ipc(0x0D, 0x03, 3, b"\x01\x00\x00", 1.5)
                 if not self._activate_pdp(settle_s=0.0 if is_lte else 2.0, apn=req_apn, ip_type=req_ip_type):
+                    self.state = "registered" if self._is_registered(require_lte=False) else "enabled"
                     self.mm.update_props(
                         MM_BEARER_PATH,
                         "org.freedesktop.ModemManager1.Bearer",
@@ -2653,6 +2662,7 @@ class ModemDaemon:
 
             if cmd == "disconnect":
                 if self.bearer_connected:
+                    self.state = "disconnecting"
                     self._sync_mm_state(MM_STATE_DISCONNECTING, MM_REASON_USER_REQUESTED)
                     self._deactivate_pdp()
                     self._clear_bearer_tracking()
@@ -2673,6 +2683,8 @@ class ModemDaemon:
             self.mm.finish_call(inv, error=("org.freedesktop.ModemManager1.Error.Core.Unsupported", f"Unknown cmd {cmd}"))
         except Exception as exc:
             log(f"MM1 cmd={cmd} error: {exc}")
+            if self.state in ("connecting", "disconnecting"):
+                self.state = "registered" if self._is_registered(require_lte=False) else "enabled"
             self._sync_mm_state(reason=MM_REASON_FAILURE)
             self.mm.finish_call(inv, error=("org.freedesktop.ModemManager1.Error.Core.Failed", str(exc)))
 

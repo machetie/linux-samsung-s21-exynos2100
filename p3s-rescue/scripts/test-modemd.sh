@@ -429,6 +429,59 @@ check(
     ok_lte and tx_lte and tx_lte[0][:2] == (0x0D, 0x14) and tx_lte[0][3][2] == 6,
     f"ok={ok_lte} tx={[(m, s, p[2] if len(p) > 2 else None) for m, s, _t, p in tx_lte]}",
 )
+
+# 8e. MM1 CONNECTING/DISCONNECTING state preservation across unsolicited IPC frames
+dm.mm_manages_net = True
+dm.user_disabled = False
+dm.bearer_connected = False
+dm.serving = {"reg": 1, "rat": 33, "plmn": "26203"}
+dm.ip_cfg = None
+seen_states_conn = []
+def fake_reg_during_connect(set_searching=True):
+    seen_states_conn.append(("pre_reg", dm.mm.modem_state, set_searching))
+    dm._handle_ipc_frame(1, mod.fmt_frame(1, 0x08, 0x03, 3, 12, bytes([5, 2, 33]) + b"26203#"))
+    seen_states_conn.append(("post_serving", dm.mm.modem_state))
+    dm._handle_ipc_frame(1, mod.fmt_frame(1, 0x07, 0x01, 3, 13, bytes([0xFF, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 4, 0])))
+    seen_states_conn.append(("post_icon", dm.mm.modem_state))
+    return True
+orig_reg = dm._register_network
+dm._register_network = fake_reg_during_connect
+dm._activate_pdp = lambda settle_s, apn=None, ip_type=None: (
+    setattr(dm, "ip_cfg", {"cid": 1, "ip4": "192.0.2.5", "ip6": None, "dns": [], "dns6": [], "mtu": 1500}),
+    True,
+)[1]
+dm._handle_mm_cmd("connect", {}, FakeInv())
+check(
+    "MM1 connect keeps CONNECTING state across unsolicited SERVING/ICON frames",
+    seen_states_conn == [
+        ("pre_reg", mod.MM_STATE_CONNECTING, False),
+        ("post_serving", mod.MM_STATE_CONNECTING),
+        ("post_icon", mod.MM_STATE_CONNECTING),
+    ] and dm.mm.modem_state == mod.MM_STATE_CONNECTED,
+    f"seen={seen_states_conn} final={dm.mm.modem_state}",
+)
+
+seen_states_disc = []
+def fake_deact():
+    dm._handle_ipc_frame(1, mod.fmt_frame(1, 0x07, 0x01, 3, 14, bytes([0xFF, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 3, 0])))
+    seen_states_disc.append(dm.mm.modem_state)
+dm._deactivate_pdp = fake_deact
+dm._handle_mm_cmd("disconnect", {}, FakeInv())
+check(
+    "MM1 disconnect keeps DISCONNECTING state across unsolicited ICON frames",
+    seen_states_disc == [mod.MM_STATE_DISCONNECTING] and dm.mm.modem_state == mod.MM_STATE_REGISTERED,
+    f"seen={seen_states_disc} final={dm.mm.modem_state}",
+)
+
+dm._activate_pdp = lambda settle_s, apn=None, ip_type=None: False
+dm._handle_mm_cmd("connect", {}, FakeInv())
+check(
+    "MM1 failed connect restores REGISTERED state cleanly",
+    dm.state == "registered" and dm.mm.modem_state == mod.MM_STATE_REGISTERED,
+    f"state={dm.state} mm_state={dm.mm.modem_state}",
+)
+
+dm._register_network = orig_reg
 dm.tx_ipc = orig_tx
 dm.pump = orig_pump
 fake_td.cleanup()
