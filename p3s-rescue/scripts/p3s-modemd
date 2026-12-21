@@ -225,6 +225,7 @@ def load_config(path: str) -> dict[str, object]:
         "sim_wait": float(get("P3S_MODEM_SIM_WAIT", str(DEFAULT_SIM_WAIT))),
         "ip_wait": float(get("P3S_MODEM_IP_WAIT", str(DEFAULT_IP_WAIT))),
         "boot_wait": float(get("P3S_MODEM_BOOT_WAIT", str(DEFAULT_BOOT_WAIT))),
+        "scan_wait": float(get("P3S_MODEM_SCAN_WAIT", "70.0")),
         "dns_priority": int(get("P3S_MODEM_DNS_PRIORITY", "200")),
     }
 
@@ -1878,6 +1879,7 @@ class ModemDaemon:
         self.last_status_write = 0.0
         self.last_signal_poll = 0.0
         self.last_scan_results: list[dict[str, object]] = []
+        self.last_scan_done = False
         self.net_configured = False
         self.last_ip_seen: tuple[object, object] = (None, None)
         self.last_ip_extra: tuple[tuple[str, ...], tuple[str, ...], int] = ((), (), 0)
@@ -2266,6 +2268,8 @@ class ModemDaemon:
                     act = pay[off + 7]
                     results.append({"status": st, "plmn": plmn, "act": act})
             self.last_scan_results = results
+            self.last_scan_done = True
+            log(f"PLMN_LIST cnt={cnt} parsed={len(results)}")
             return
 
         if (mc, sc) == (0x07, 0x01):
@@ -2317,7 +2321,7 @@ class ModemDaemon:
                     log(f"CALL_STATUS cid={cid} state={state} qci={qci}")
             return
 
-        if mc == 0x01 and sc == 0x02 and len(pay) >= 4:
+        if mc == 0x80 and sc == 0x01 and len(pay) >= 4:
             if self.verbose or pay[0] == 0x0D:
                 log(f"GEN_RESP for {pay[0]:#04x},{pay[1]:#04x} status={pay[2]:#04x}{pay[3]:#04x}")
 
@@ -2580,15 +2584,25 @@ class ModemDaemon:
 
             if cmd == "scan":
                 self.last_scan_results = []
+                self.last_scan_done = False
                 if self.sim_ch is not None:
-                    self.tx_ipc(0x08, 0x04, 2, b"", 8.0)
+                    self.tx_ipc(0x08, 0x04, 2, b"", 0.25)
+                    dl = time.monotonic() + float(self.cfg.get("scan_wait", 70.0))
+                    while not self.stop_requested and not self.last_scan_done and time.monotonic() < dl:
+                        self.pump(0.25)
+                if not self.last_scan_done:
+                    self.mm.finish_call(inv, error=("org.freedesktop.ModemManager1.Error.Core.Retry", "Network scan timed out"))
+                    return
                 out = []
                 for e in self.last_scan_results:
+                    mm_act = rat_to_mm_access_tech(int(e["act"]), 0)
+                    if mm_act == MM_ACT_UNKNOWN and e["act"] in (7, 8):
+                        mm_act = MM_ACT_LTE
                     out.append({
                         "status": self.mm.GLib.Variant("u", 2 if e["status"] == 3 else (1 if e["status"] == 2 else 3)),
                         "operator-code": self.mm.GLib.Variant("s", str(e["plmn"])),
                         "operator-long": self.mm.GLib.Variant("s", self.operator_name if e["plmn"] == self.serving.get("plmn") and self.operator_name else str(e["plmn"])),
-                        "access-technology": self.mm.GLib.Variant("u", MM_ACT_LTE if e["act"] in (7, 8) else MM_ACT_GSM),
+                        "access-technology": self.mm.GLib.Variant("u", mm_act),
                     })
                 self.mm.finish_call(inv, "(aa{sv})", (out,))
                 return

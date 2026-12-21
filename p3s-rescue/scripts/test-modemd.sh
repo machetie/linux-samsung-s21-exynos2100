@@ -481,6 +481,55 @@ check(
     f"state={dm.state} mm_state={dm.mm.modem_state}",
 )
 
+# 8f. MM1 scan (PLMN_LIST) waits for completion and maps s5123ap RAT bytes
+dm.mm.GLib = type("_FakeGLib", (), {"Variant": staticmethod(lambda s, v: (s, v))})
+dm.sim_ch = 1
+dm.operator_name = "o2 - de"
+dm.serving = {"reg": 2, "rat": 33, "plmn": "26203"}
+dm.tx_ipc = lambda mc, sc, tp, payload=b"", wait_s=1.0: (
+    dm._handle_ipc_frame(
+        1,
+        mod.fmt_frame(
+            1,
+            0x08,
+            0x04,
+            2,
+            15,
+            bytes([2])
+            + bytes([3]) + b"26203#" + bytes([0x21, 0, 0])
+            + bytes([2]) + b"26201#" + bytes([0x03, 0, 0]),
+        ),
+    )
+    if (mc, sc) == (0x08, 0x04)
+    else None
+)
+dm._handle_mm_cmd("scan", {}, FakeInv())
+scan_sig, scan_val, scan_err = dm.mm.calls[-1]
+scan_items = scan_val[0] if scan_sig == "(aa{sv})" and scan_val else []
+check(
+    "MM1 scan maps 0x21->LTE and 0x03->GPRS with operator name",
+    scan_err is None
+    and len(scan_items) == 2
+    and scan_items[0]["operator-code"] == ("s", "26203")
+    and scan_items[0]["operator-long"] == ("s", "o2 - de")
+    and scan_items[0]["access-technology"] == ("u", mod.MM_ACT_LTE)
+    and scan_items[0]["status"] == ("u", 2)
+    and scan_items[1]["operator-code"] == ("s", "26201")
+    and scan_items[1]["access-technology"] == ("u", mod.MM_ACT_GPRS)
+    and scan_items[1]["status"] == ("u", 1),
+    f"scan_sig={scan_sig} scan_val={scan_val} scan_err={scan_err}",
+)
+
+dm.cfg["scan_wait"] = 0.05
+dm.tx_ipc = lambda mc, sc, tp, payload=b"", wait_s=1.0: None
+dm._handle_mm_cmd("scan", {}, FakeInv())
+_, _, timeout_err = dm.mm.calls[-1]
+check(
+    "MM1 scan returns Retry error on timeout",
+    timeout_err is not None and "Retry" in timeout_err[0],
+    f"timeout_err={timeout_err}",
+)
+
 dm._register_network = orig_reg
 dm.tx_ipc = orig_tx
 dm.pump = orig_pump
