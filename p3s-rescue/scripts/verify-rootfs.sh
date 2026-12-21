@@ -46,10 +46,11 @@ if grep -q 'modemmanager' "${RESCUE_DIR}/scripts/build-rootfs.sh" \
    && grep -q 'gir1.2-glib-2.0' "${RESCUE_DIR}/scripts/build-rootfs.sh" \
    && grep -q 'p3s-modemd' "${RESCUE_DIR}/scripts/build-rootfs.sh" \
    && grep -q 'p3s-modem.service' "${RESCUE_DIR}/scripts/build-rootfs.sh" \
+   && grep -q 'p3s-gsm.nmconnection' "${RESCUE_DIR}/scripts/build-rootfs.sh" \
    && grep -q 'dbus-org.freedesktop.ModemManager1.service' "${RESCUE_DIR}/scripts/build-rootfs.sh"; then
-    ok "build-rootfs.sh provisions modemmanager/python3-gi/gir1.2-glib-2.0, p3s-modemd, and p3s-modem.service MM1 alias (#256)"
+    ok "build-rootfs.sh provisions modemmanager/python3-gi/gir1.2-glib-2.0, p3s-modemd, p3s-modem.service MM1 alias, and p3s-gsm.nmconnection (#256)"
 else
-    bad "build-rootfs.sh missing cellular packages or p3s-modemd/p3s-modem.service provisioning (#256)"
+    bad "build-rootfs.sh missing cellular packages, p3s-modemd/p3s-modem.service, or p3s-gsm.nmconnection (#256)"
 fi
 if ! grep -q 'scaling=@as \[\]' "${RESCUE_DIR}/scripts/build-rootfs.sh" \
    && grep -q 'rm -f "${MNT}/etc/dconf/db/local.d/01-osk-size"' "${RESCUE_DIR}/scripts/build-rootfs.sh" \
@@ -209,12 +210,19 @@ if [ -r "${MNT}/etc/locale.conf" ] \
 else
     bad "/etc/locale.conf missing/wrong mode or /etc/default/locale dangling (#165)"
 fi
+GSM_NM="${MNT}/etc/NetworkManager/system-connections/p3s-gsm.nmconnection"
 if [ -x "${MNT}/usr/bin/nmcli" ] \
    && [ -f "${MNT}/etc/NetworkManager/system-connections/.p3s-wlan-placeholder" ] \
-   && ! find "${MNT}/etc/NetworkManager/system-connections" -maxdepth 1 -name '*.nmconnection' -print -quit | grep -q .; then
-    ok "NetworkManager installed with WLAN profile placeholder and zero baked-in .nmconnection/PSKs"
+   && sudo -n test -f "${GSM_NM}" \
+   && [ "$(sudo -n stat -c %a "${GSM_NM}" 2>/dev/null)" = "600" ] \
+   && sudo -n grep -q '^type=gsm$' "${GSM_NM}" \
+   && sudo -n grep -q '^apn=internet$' "${GSM_NM}" \
+   && sudo -n grep -q '^autoconnect-retries=0$' "${GSM_NM}" \
+   && sudo -n grep -q '^route-metric=700$' "${GSM_NM}" \
+   && ! find "${MNT}/etc/NetworkManager/system-connections" -maxdepth 1 -name '*.nmconnection' ! -name 'p3s-gsm.nmconnection' -print -quit | grep -q .; then
+    ok "NetworkManager installed with p3s-gsm.nmconnection (0600, metric=700), WLAN placeholder, and zero baked-in WLAN .nmconnection/PSKs"
 else
-    bad "NetworkManager missing, placeholder absent, or unexpected baked-in .nmconnection present"
+    bad "NetworkManager missing, p3s-gsm.nmconnection invalid, placeholder absent, or unexpected baked-in .nmconnection present"
 fi
 if grep -q "^rescue:x:1000:1000:" "${MNT}/etc/passwd"; then
     ok "user rescue has uid/gid 1000"

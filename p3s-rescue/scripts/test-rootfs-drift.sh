@@ -253,7 +253,12 @@ def run_drift_check(entries, target, label_prefix=""):
                     print(f"{label_prefix}SKIPPED: {rel_path} (host-specific whitespace formatting)")
                     skip_n += 1
                     continue
-            reasons.append("content_mismatch")
+            if rel_path == "/etc/NetworkManager/system-connections/p3s-gsm.nmconnection":
+                strip_ts = lambda s: re.sub(r'^timestamp=\d+\n', '', s, flags=re.MULTILINE)
+                if strip_ts(actual_content) == strip_ts(expected_content):
+                    actual_content = expected_content
+            if actual_content != expected_content:
+                reasons.append("content_mismatch")
         if ent["expected_mode"] and actual_mode != ent["expected_mode"]:
             reasons.append(f"mode={actual_mode}!=expected_{ent['expected_mode']}")
 

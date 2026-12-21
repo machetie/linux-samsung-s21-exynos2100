@@ -1497,6 +1497,31 @@ sudo -n tee "${MNT}/etc/NetworkManager/system-connections/.p3s-wlan-placeholder"
 EOF
 sudo -n chmod 0644 "${MNT}/etc/NetworkManager/system-connections/.p3s-wlan-placeholder"
 sudo -n chown 0:0 "${MNT}/etc/NetworkManager/system-connections/.p3s-wlan-placeholder"
+sudo -n tee "${MNT}/etc/NetworkManager/system-connections/p3s-gsm.nmconnection" > /dev/null <<'EOF'
+[connection]
+id=p3s-gsm
+uuid=37525beb-3f40-4436-a821-6d1b6b7de93c
+type=gsm
+autoconnect-retries=0
+
+[gsm]
+apn=internet
+
+[ipv4]
+dns-priority=100
+method=auto
+route-metric=700
+
+[ipv6]
+addr-gen-mode=default
+dns-priority=100
+method=auto
+route-metric=700
+
+[proxy]
+EOF
+sudo -n chmod 0600 "${MNT}/etc/NetworkManager/system-connections/p3s-gsm.nmconnection"
+sudo -n chown 0:0 "${MNT}/etc/NetworkManager/system-connections/p3s-gsm.nmconnection"
 if [ -n "${P3S_NM_CONNECTION_FILE:-}" ] && [ -r "${P3S_NM_CONNECTION_FILE}" ]; then
     NM_CONN_DST="${MNT}/etc/NetworkManager/system-connections/$(basename "${P3S_NM_CONNECTION_FILE}")"
     sudo -n cp "${P3S_NM_CONNECTION_FILE}" "${NM_CONN_DST}"
