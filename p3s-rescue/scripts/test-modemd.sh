@@ -295,6 +295,84 @@ check(
     and dm.last_ip_seen == (None, None),
     f"connect_err={connect_err} disconnect_err={disconnect_err} after_connect={ip_after_connect} after_disconnect={dm.last_ip_seen}",
 )
+
+# 8c. Bearer renewal / IP_CFG change propagation under NM and standalone modes
+dm.mm_manages_net = True
+dm.user_disabled = False
+dm.serving = {"reg": 2, "rat": 33, "plmn": "26203"}
+dm.ip_cfg = {"ip4": "192.0.2.5", "ip6": "2001:db8::5", "dns": ["198.51.100.1"], "dns6": ["2001:db8::53"], "mtu": 1500}
+dm._activate_pdp = lambda settle_s, apn=None, ip_type=None: True
+dm._handle_mm_cmd("connect", {}, FakeInv())
+dm._activate_pdp = lambda settle_s, apn=None, ip_type=None: (_ for _ in ()).throw(AssertionError("unexpected direct _activate_pdp in NM mode"))
+# IP change under NM drops bearer instead of leaving stale rmnet0 IPs
+dm.ip_cfg = {"ip4": "192.0.2.99", "ip6": "2001:db8::99", "dns": ["198.51.100.1"], "dns6": ["2001:db8::53"], "mtu": 1500}
+dm._process_bearer_events(10.0)
+b_props = dm.mm.props[(mod.MM_BEARER_PATH, "org.freedesktop.ModemManager1.Bearer")]
+check(
+    "NM mode IP_CFG change drops bearer to REGISTERED with cleared IP configs",
+    not dm.bearer_connected
+    and dm.ip_cfg is None
+    and dm.last_ip_seen == (None, None)
+    and dm.mm.modem_state == mod.MM_STATE_REGISTERED
+    and b_props["Connected"] == ("b", False)
+    and b_props["Ip4Config"] == ("a{sv}", {"method": ("u", 0)})
+    and b_props["Ip6Config"] == ("a{sv}", {"method": ("u", 0)}),
+    f"conn={dm.bearer_connected} st={dm.mm.modem_state} b={b_props}",
+)
+
+# DNS-only change under NM also drops bearer
+dm.ip_cfg = {"ip4": "192.0.2.5", "ip6": "2001:db8::5", "dns": ["198.51.100.1"], "dns6": ["2001:db8::53"], "mtu": 1500}
+dm._activate_pdp = lambda settle_s, apn=None, ip_type=None: True
+dm._handle_mm_cmd("connect", {}, FakeInv())
+dm.ip_cfg = {"ip4": "192.0.2.5", "ip6": "2001:db8::5", "dns": ["198.51.100.2"], "dns6": ["2001:db8::53"], "mtu": 1500}
+dm._process_bearer_events(11.0)
+check(
+    "NM mode DNS change drops bearer to REGISTERED",
+    not dm.bearer_connected and dm.mm.modem_state == mod.MM_STATE_REGISTERED,
+    f"conn={dm.bearer_connected} st={dm.mm.modem_state}",
+)
+
+# CALL_STATUS=3 while reg=1 under NM drops bearer to ENABLED without direct reactivate
+dm.ip_cfg = {"ip4": "192.0.2.5", "ip6": "2001:db8::5", "dns": [], "dns6": [], "mtu": 1500}
+dm._handle_mm_cmd("connect", {}, FakeInv())
+dm._activate_pdp = lambda settle_s, apn=None, ip_type=None: (_ for _ in ()).throw(AssertionError("unexpected direct _activate_pdp in NM mode"))
+dm.serving = {"reg": 1, "rat": 33, "plmn": "26203"}
+dm.call_state = 3
+dm._process_bearer_events(12.0)
+check(
+    "NM mode CALL_STATUS=3 while reg=1 drops bearer to ENABLED",
+    not dm.bearer_connected and dm.mm.modem_state == mod.MM_STATE_ENABLED and dm.ip_cfg is None,
+    f"conn={dm.bearer_connected} st={dm.mm.modem_state}",
+)
+
+# Mismatched cid IP_CFG frame is ignored
+dm.ip_cfg = {"cid": 1, "ip4": "192.0.2.5", "ip6": None, "dns": [], "dns6": [], "mtu": 1500}
+other_cid = bytes([2, 0x07, 0x20, 198, 51, 100, 99]) + bytes(20)
+dm._handle_ipc_frame(1, mod.fmt_frame(1, 0x0D, 0x09, 2, 1, other_cid))
+check("IP_CFG for mismatched cid is ignored", dm.ip_cfg["ip4"] == "192.0.2.5")
+
+# Standalone mode still reactivates on CALL_STATUS=3 and reapplies network
+dm.mm_manages_net = False
+dm.serving = {"reg": 2, "rat": 33, "plmn": "26203"}
+dm.bearer_connected = True
+dm.last_ip_seen = dm._current_ip_pair()
+dm.last_ip_extra = dm._current_ip_extra()
+dm.call_state = 3
+dm.next_reactivate = 0.0
+dm.reactivate_attempts = 0
+applied = []
+dm._apply_network = lambda: applied.append(dm.ip_cfg["ip4"])
+def fake_react(settle_s, apn=None, ip_type=None):
+    dm.ip_cfg = {"ip4": "192.0.2.77", "ip6": None, "dns": [], "dns6": [], "mtu": 1500}
+    dm.call_state = 1
+    return True
+dm._activate_pdp = fake_react
+dm._process_bearer_events(20.0)
+check(
+    "standalone mode reactivates on CALL_STATUS=3 and applies new IP",
+    dm.bearer_connected and applied == ["192.0.2.77"] and dm.last_ip_seen == ("192.0.2.77", None),
+    f"conn={dm.bearer_connected} applied={applied} last={dm.last_ip_seen}",
+)
 fake_td.cleanup()
 
 # 9. systemd unit sanity

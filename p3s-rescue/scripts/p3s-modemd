@@ -1879,11 +1879,38 @@ class ModemDaemon:
         self.last_scan_results: list[dict[str, object]] = []
         self.net_configured = False
         self.last_ip_seen: tuple[object, object] = (None, None)
+        self.last_ip_extra: tuple[tuple[str, ...], tuple[str, ...], int] = ((), (), 0)
         self.reactivate_attempts = 0
         self.next_reactivate = 0.0
 
     def _current_ip_pair(self) -> tuple[object, object]:
         return (self.ip_cfg.get("ip4"), self.ip_cfg.get("ip6")) if self.ip_cfg else (None, None)
+
+    def _current_ip_extra(self) -> tuple[tuple[str, ...], tuple[str, ...], int]:
+        if not self.ip_cfg:
+            return ((), (), 0)
+        return (
+            tuple(str(x) for x in (self.ip_cfg.get("dns") or ())),
+            tuple(str(x) for x in (self.ip_cfg.get("dns6") or ())),
+            int(self.ip_cfg.get("mtu") or 0),
+        )
+
+    def _clear_bearer_tracking(self) -> None:
+        self.bearer_connected = False
+        self.net_configured = False
+        self.ip_cfg = None
+        self.last_ip_seen = (None, None)
+        self.last_ip_extra = ((), (), 0)
+        self.reactivate_attempts = 0
+        self.next_reactivate = 0.0
+
+    def _drop_bearer_to_nm(self, reason: int = MM_REASON_UNKNOWN, log_msg: str = "") -> None:
+        if log_msg:
+            log(log_msg)
+        self._clear_bearer_tracking()
+        self.state = "registered" if self._is_registered(require_lte=False) else "enabled"
+        self._sync_mm_state(reason=reason)
+        self.write_status(force=True)
 
     def request_stop(self, signum: int, _frame: object) -> None:
         log(f"received signal {signum}, shutting down")
@@ -2261,7 +2288,7 @@ class ModemDaemon:
 
         if (mc, sc) == (0x0D, 0x09):
             cfg = parse_ip_cfg(pay)
-            if cfg:
+            if cfg and int(cfg["cid"]) == int(self.cfg["cid"]):
                 self.ip_cfg = cfg
                 log(
                     f"IP_CFG cid={cfg['cid']} field={cfg['field']:#06x} "
@@ -2485,9 +2512,7 @@ class ModemDaemon:
             if cmd == "delete_bearer":
                 if self.bearer_connected:
                     self._deactivate_pdp()
-                    self.bearer_connected = False
-                    self.net_configured = False
-                    self.last_ip_seen = (None, None)
+                    self._clear_bearer_tracking()
                 self.bearer_created = False
                 self._sync_mm_state(reason=MM_REASON_USER_REQUESTED)
                 self.mm.finish_call(inv)
@@ -2498,9 +2523,7 @@ class ModemDaemon:
                 if not en:
                     if self.bearer_connected:
                         self._deactivate_pdp()
-                        self.bearer_connected = False
-                        self.net_configured = False
-                        self.last_ip_seen = (None, None)
+                        self._clear_bearer_tracking()
                         if not self.mm_manages_net and not self.no_net:
                             self.net.teardown()
                     self.user_disabled = True
@@ -2605,6 +2628,7 @@ class ModemDaemon:
                 self.bearer_connected = True
                 self.net_configured = True
                 self.last_ip_seen = self._current_ip_pair()
+                self.last_ip_extra = self._current_ip_extra()
                 self.reactivate_attempts = 0
                 if not self.mm_manages_net:
                     self._apply_network()
@@ -2626,9 +2650,7 @@ class ModemDaemon:
                 if self.bearer_connected:
                     self._sync_mm_state(MM_STATE_DISCONNECTING, MM_REASON_USER_REQUESTED)
                     self._deactivate_pdp()
-                    self.bearer_connected = False
-                    self.net_configured = False
-                    self.last_ip_seen = (None, None)
+                    self._clear_bearer_tracking()
                     if not self.mm_manages_net and not self.no_net:
                         self.net.teardown()
                 self.state = "registered" if self._is_registered(require_lte=False) else "enabled"
@@ -2700,6 +2722,62 @@ class ModemDaemon:
             return False
         return True
 
+    def _process_bearer_events(self, now: float) -> bool:
+        """Handle IP_CFG changes and CP-initiated CALL_STATUS drops.
+
+        Under NetworkManager (mm_manages_net=True), drop the MM1 bearer so NM
+        tears down stale rmnet0 addresses/DNS and reconnects with fresh IP_CFG.
+        Returns False when standalone mode exceeds max reactivation retries.
+        """
+        cur_ip = self._current_ip_pair()
+        cur_extra = self._current_ip_extra()
+        if (
+            self.bearer_connected
+            and any(cur_ip)
+            and (cur_ip != self.last_ip_seen or cur_extra != self.last_ip_extra)
+        ):
+            if self.mm_manages_net:
+                self._drop_bearer_to_nm(
+                    reason=MM_REASON_UNKNOWN,
+                    log_msg="IP_CFG changed under NetworkManager; dropping bearer so NM reapplies fresh IP/DNS",
+                )
+                return True
+            log("IP_CFG updated; refreshing network/bearer configuration")
+            self._apply_network()
+            self.last_ip_seen = cur_ip
+            self.last_ip_extra = cur_extra
+            self.state = "connected"
+            self.reactivate_attempts = 0
+            self._sync_mm_state(MM_STATE_CONNECTED)
+            self.write_status(force=True)
+
+        if self.call_state in (0, 3) and self.bearer_connected and not self.user_disabled:
+            if self.mm_manages_net:
+                self._drop_bearer_to_nm(
+                    reason=MM_REASON_UNKNOWN,
+                    log_msg=f"CALL_STATUS={self.call_state}; dropping bearer so NetworkManager reconnects with fresh IP/DNS",
+                )
+                return True
+            if now >= self.next_reactivate:
+                self.reactivate_attempts += 1
+                if self.reactivate_attempts > MAX_REACTIVATE_RETRIES:
+                    raise RuntimeError("PDP stayed down after max reactivation retries")
+                backoff = 5.0 * (2 ** (self.reactivate_attempts - 1))
+                log(f"CALL_STATUS={self.call_state}; reactivation attempt {self.reactivate_attempts}/{MAX_REACTIVATE_RETRIES}")
+                self.state = "reconnecting"
+                self.write_status(force=True)
+                if self._is_registered(require_lte=False) and self._activate_pdp(settle_s=2.0):
+                    self._apply_network()
+                    self.last_ip_seen = self._current_ip_pair()
+                    self.last_ip_extra = self._current_ip_extra()
+                    self.state = "connected"
+                    self.reactivate_attempts = 0
+                    self._sync_mm_state(MM_STATE_CONNECTED)
+                    self.write_status(force=True)
+                else:
+                    self.next_reactivate = time.monotonic() + backoff
+        return True
+
     def run(self) -> int:
         signal.signal(signal.SIGTERM, self.request_stop)
         signal.signal(signal.SIGINT, self.request_stop)
@@ -2769,57 +2847,18 @@ class ModemDaemon:
 
             last_health = time.monotonic()
             self.last_ip_seen = self._current_ip_pair()
+            self.last_ip_extra = self._current_ip_extra()
             while not self.stop_requested:
                 self.pump(1.0, dispatch_mm=True)
                 if self.stop_requested:
                     break
                 now = time.monotonic()
 
-                # Apply updated IP configuration if the CP renews it.
-                cur_ip = self._current_ip_pair()
-                if any(cur_ip) and cur_ip != self.last_ip_seen and self.bearer_connected:
-                    log("IP_CFG updated; refreshing network/bearer configuration")
-                    if not self.mm_manages_net:
-                        self._apply_network()
-                    self.last_ip_seen = cur_ip
-                    self.state = "connected"
-                    self.reactivate_attempts = 0
-                    self._sync_mm_state(MM_STATE_CONNECTED)
-                    self.write_status(force=True)
+                self._process_bearer_events(now)
 
                 # Monitor DNS fallback if NetworkManager rewrote resolv.conf.
                 if not self.mm_manages_net and not self.no_net and self.ip_cfg and self.net.active_backend == "ip":
                     self.net.ensure_resolv_fallback(list(self.ip_cfg["dns"]))
-
-                # Re-activate PDP if the CP drops the call while still registered and connected.
-                if self.call_state in (0, 3) and self.bearer_connected and not self.user_disabled:
-                    if now >= self.next_reactivate:
-                        self.reactivate_attempts += 1
-                        if self.reactivate_attempts > MAX_REACTIVATE_RETRIES:
-                            if self.mm_manages_net:
-                                log("PDP stayed down; marking bearer disconnected")
-                                self.bearer_connected = False
-                                self.net_configured = False
-                                self.state = "registered" if self._is_registered(require_lte=False) else "enabled"
-                                self._sync_mm_state(reason=MM_REASON_FAILURE)
-                                self.write_status(force=True)
-                            else:
-                                raise RuntimeError("PDP stayed down after max reactivation retries")
-                        else:
-                            backoff = 5.0 * (2 ** (self.reactivate_attempts - 1))
-                            log(f"CALL_STATUS={self.call_state}; reactivation attempt {self.reactivate_attempts}/{MAX_REACTIVATE_RETRIES}")
-                            self.state = "reconnecting"
-                            self.write_status(force=True)
-                            if self._is_registered(require_lte=False) and self._activate_pdp(settle_s=2.0):
-                                if not self.mm_manages_net:
-                                    self._apply_network()
-                                self.last_ip_seen = self._current_ip_pair()
-                                self.state = "connected"
-                                self.reactivate_attempts = 0
-                                self._sync_mm_state(MM_STATE_CONNECTED)
-                                self.write_status(force=True)
-                            else:
-                                self.next_reactivate = time.monotonic() + backoff
 
                 if now - self.last_signal_poll >= 15.0 and self.sim_ch is not None and not self.user_disabled:
                     self.last_signal_poll = now
