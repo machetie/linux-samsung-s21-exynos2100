@@ -373,6 +373,64 @@ check(
     dm.bearer_connected and applied == ["192.0.2.77"] and dm.last_ip_seen == ("192.0.2.77", None),
     f"conn={dm.bearer_connected} applied={applied} last={dm.last_ip_seen}",
 )
+
+# 8d. Transient CALL_STATUS=3->1 burst, non-sticky IPv4 fallback, DEFINE_PDP stale call_state, and _try_lte proto=6
+dm.mm_manages_net = True
+dm.user_disabled = False
+dm.serving = {"reg": 2, "rat": 33, "plmn": "26203"}
+dm.bearer_connected = True
+dm.call_state = 1
+dm.call_drop_seen = False
+dm.ip_cfg = {"cid": 1, "ip4": "192.0.2.5", "ip6": "2001:db8::5", "dns": [], "dns6": [], "mtu": 1500}
+dm.last_ip_seen = dm._current_ip_pair()
+dm.last_ip_extra = dm._current_ip_extra()
+dm._handle_ipc_frame(1, mod.fmt_frame(1, 0x0D, 0x10, 3, 10, bytes([1, 3]) + bytes(8)))
+dm._handle_ipc_frame(1, mod.fmt_frame(1, 0x0D, 0x10, 3, 11, bytes([1, 1]) + bytes(8)))
+dm._process_bearer_events(21.0)
+check(
+    "NM mode catches transient CALL_STATUS=3->1 burst and clears call_drop_seen",
+    not dm.bearer_connected and not dm.call_drop_seen and dm.mm.modem_state == mod.MM_STATE_REGISTERED,
+    f"conn={dm.bearer_connected} drop_seen={dm.call_drop_seen} st={dm.mm.modem_state}",
+)
+
+tx_log = []
+orig_tx = dm.tx_ipc
+orig_pump = dm.pump
+def fake_tx(mc, sc, tp, payload=b"", wait_s=1.0):
+    tx_log.append((mc, sc, tp, payload))
+    if (mc, sc) == (0x0D, 0x01):
+        # Simulate stale CALL_STATUS=3 arriving during DEFINE_PDP.
+        dm.call_state = 3
+    elif (mc, sc) == (0x0D, 0x04):
+        proto_used = [p[2] for m, s, _t, p in tx_log if (m, s) == (0x0D, 0x01)][-1]
+        if proto_used == 6:
+            dm.call_state = 3
+        else:
+            dm.ip_cfg = {"cid": 1, "ip4": "192.0.2.88", "ip6": None, "dns": [], "dns6": [], "mtu": 1500}
+            dm.call_state = 1
+dm.tx_ipc = fake_tx
+dm.pump = lambda _s, dispatch_mm=False: None
+dm.bearer_ip_type = mod.MM_IP_FAMILY_IPV4V6
+ok_fb = mod.ModemDaemon._activate_pdp(dm, settle_s=0.0, apn="internet", ip_type=mod.MM_IP_FAMILY_IPV4V6)
+protos_tried = [p[2] for m, s, _t, p in tx_log if (m, s) == (0x0D, 0x01)]
+check(
+    "_activate_pdp fallback keeps IPV4V6 preference and ignores stale DEFINE_PDP call_state=3",
+    ok_fb and protos_tried == [6, 2] and dm.bearer_ip_type == mod.MM_IP_FAMILY_IPV4V6,
+    f"ok={ok_fb} protos={protos_tried} ip_type={dm.bearer_ip_type}",
+)
+
+tx_lte = []
+dm.tx_ipc = lambda mc, sc, tp, payload=b"", wait_s=1.0: tx_lte.append((mc, sc, tp, payload))
+dm.serving = {"reg": 2, "rat": 33, "plmn": "26203"}
+dm._activate_pdp = lambda settle_s, apn=None, ip_type=None: True
+ok_lte = dm._try_lte()
+check(
+    "_try_lte requests dual-stack IPv4v6 (proto=6)",
+    ok_lte and tx_lte and tx_lte[0][:2] == (0x0D, 0x14) and tx_lte[0][3][2] == 6,
+    f"ok={ok_lte} tx={[(m, s, p[2] if len(p) > 2 else None) for m, s, _t, p in tx_lte]}",
+)
+dm.tx_ipc = orig_tx
+dm.pump = orig_pump
 fake_td.cleanup()
 
 # 9. systemd unit sanity

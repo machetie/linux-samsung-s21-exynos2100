@@ -1870,6 +1870,7 @@ class ModemDaemon:
         self.rssi_info: dict[str, int] = {}
         self.ip_cfg: dict[str, object] | None = None
         self.call_state: int | None = None
+        self.call_drop_seen = False
         self.qci: int | None = None
         self.state = "init"
         self.base_reset_req: int | None = None
@@ -1899,6 +1900,7 @@ class ModemDaemon:
         self.bearer_connected = False
         self.net_configured = False
         self.ip_cfg = None
+        self.call_drop_seen = False
         self.last_ip_seen = (None, None)
         self.last_ip_extra = ((), (), 0)
         self.reactivate_attempts = 0
@@ -2305,6 +2307,8 @@ class ModemDaemon:
                 prev_state = self.call_state
                 self.call_state = state
                 self.qci = qci
+                if state in (0, 3) and self.bearer_connected and not self.user_disabled:
+                    self.call_drop_seen = True
                 if state != prev_state or qci is not None:
                     log(f"CALL_STATUS cid={cid} state={state} qci={qci}")
             return
@@ -2403,6 +2407,7 @@ class ModemDaemon:
                 self.pump(settle_s)
             if self.stop_requested:
                 return False
+            self.call_state = None
             self.tx_ipc(0x0D, 0x04, 3, set_pdp_activate_payload(cid, 1), 1.0)
             dl = time.monotonic() + float(self.cfg["ip_wait"])
             while not self.stop_requested and time.monotonic() < dl:
@@ -2413,13 +2418,12 @@ class ModemDaemon:
                 self.pump(0.5)
             return bool(self.ip_cfg and (self.ip_cfg.get("ip4") or self.ip_cfg.get("ip6")))
 
+        self.bearer_ip_type = use_ip_type
         if attempt(proto):
-            self.bearer_ip_type = use_ip_type
             return True
         if proto != 2 and not self.stop_requested:
-            log(f"PDP proto={proto} failed; retrying IPv4 (proto=2)")
+            log(f"PDP proto={proto} failed; retrying IPv4 (proto=2) for this session")
             if attempt(2):
-                self.bearer_ip_type = MM_IP_FAMILY_IPV4
                 return True
         return False
 
@@ -2627,6 +2631,7 @@ class ModemDaemon:
                     return
                 self.bearer_connected = True
                 self.net_configured = True
+                self.call_drop_seen = False
                 self.last_ip_seen = self._current_ip_pair()
                 self.last_ip_extra = self._current_ip_extra()
                 self.reactivate_attempts = 0
@@ -2676,7 +2681,7 @@ class ModemDaemon:
         self.state = "attaching_lte"
         self.write_status(force=True)
         apn_b = str(self.cfg["apn"]).encode("ascii")
-        self.tx_ipc(0x0D, 0x14, 3, lte_attach_payload(apn_b, 2, 1), 1.0)
+        self.tx_ipc(0x0D, 0x14, 3, lte_attach_payload(apn_b, 6, 1), 1.0)
         dl = time.monotonic() + float(self.cfg["lte_wait"])
         while not self.stop_requested and time.monotonic() < dl:
             if self._is_registered(require_lte=True):
@@ -2751,11 +2756,12 @@ class ModemDaemon:
             self._sync_mm_state(MM_STATE_CONNECTED)
             self.write_status(force=True)
 
-        if self.call_state in (0, 3) and self.bearer_connected and not self.user_disabled:
+        if (self.call_state in (0, 3) or self.call_drop_seen) and self.bearer_connected and not self.user_disabled:
+            drop_state = self.call_state if self.call_state in (0, 3) else "transient"
             if self.mm_manages_net:
                 self._drop_bearer_to_nm(
                     reason=MM_REASON_UNKNOWN,
-                    log_msg=f"CALL_STATUS={self.call_state}; dropping bearer so NetworkManager reconnects with fresh IP/DNS",
+                    log_msg=f"CALL_STATUS={drop_state}; dropping bearer so NetworkManager reconnects with fresh IP/DNS",
                 )
                 return True
             if now >= self.next_reactivate:
@@ -2763,11 +2769,12 @@ class ModemDaemon:
                 if self.reactivate_attempts > MAX_REACTIVATE_RETRIES:
                     raise RuntimeError("PDP stayed down after max reactivation retries")
                 backoff = 5.0 * (2 ** (self.reactivate_attempts - 1))
-                log(f"CALL_STATUS={self.call_state}; reactivation attempt {self.reactivate_attempts}/{MAX_REACTIVATE_RETRIES}")
+                log(f"CALL_STATUS={drop_state}; reactivation attempt {self.reactivate_attempts}/{MAX_REACTIVATE_RETRIES}")
                 self.state = "reconnecting"
                 self.write_status(force=True)
                 if self._is_registered(require_lte=False) and self._activate_pdp(settle_s=2.0):
                     self._apply_network()
+                    self.call_drop_seen = False
                     self.last_ip_seen = self._current_ip_pair()
                     self.last_ip_extra = self._current_ip_extra()
                     self.state = "connected"
