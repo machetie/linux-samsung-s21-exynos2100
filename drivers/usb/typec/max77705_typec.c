@@ -56,6 +56,7 @@
 #define  CC_VCNSTAT		BIT(3)
 #define  CC_STAT		GENMASK(2, 0)
 #define USBC_REG_CC_STATUS1	0x0b
+#define  CC_CONNSTAT		BIT(1)	/* moisture: 0 dry, 1 water */
 #define USBC_REG_PD_STATUS0	0x0c
 #define USBC_REG_PD_STATUS1	0x0d
 #define  PD_DATAROLE_DFP	BIT(7)
@@ -102,6 +103,16 @@
 #define PD_MAX_MW			15000	/* pd_charging_charge_power */
 
 #define CHARGER_PSY_NAME		"max77705-charger"
+
+/* Controller reset, as Samsung's max77705_reset_ic() does it */
+#define USBC_REG_SW_RESET		0x80
+#define USBC_SW_RESET_CMD		0x0f
+#define USBC_SW_RESET_MS		100
+
+/* Automatic reset out of the moisture state */
+#define WATER_SETTLE_MS			2000
+#define WATER_RESET_INTERVAL		(60 * HZ)
+#define WATER_RESET_MAX			3	/* per boot */
 
 struct max77705_srccap {
 	int num, sel;			/* PDO positions are 1-based */
@@ -151,6 +162,12 @@ struct max77705_typec {
 	bool altmode_armed;	/* discovery was started for this attach */
 	u8 altmode_tries;	/* automatic retries used up */
 	unsigned int altmode_gen;	/* bumped when the attach is over */
+	struct delayed_work water_work;
+	bool water;		/* controller reports moisture */
+	bool water_armed;	/* water_work may be queued */
+	bool shut_down;
+	unsigned int water_resets;	/* automatic resets so far */
+	unsigned long water_next;	/* earliest next automatic reset */
 };
 
 /* Structured VDM header, as the MAX77705 mailbox wants it (little endian). */
@@ -277,6 +294,16 @@ static bool dp_altmode_source = true;
 module_param(dp_altmode_source, bool, 0644);
 MODULE_PARM_DESC(dp_altmode_source,
 		 "Also run DisplayPort alt mode entry as power source (default on)");
+
+static bool water_reset = true;
+module_param(water_reset, bool, 0644);
+MODULE_PARM_DESC(water_reset,
+		 "Reset an idle controller that reports moisture (default on; at most 3 times per boot, 60 s apart)");
+
+static int water_detect = -1;
+module_param(water_detect, int, 0644);
+MODULE_PARM_DESC(water_detect,
+		 "Firmware moisture detection, applied at controller init: -1 leave as is (default), 0 off, 1 on. Off sends the byte Samsung also uses for auto VBUS on");
 
 #define ALTMODE_RETRIES		3
 #define ALTMODE_RETRY_MS	1000
@@ -467,18 +494,39 @@ static void max77705_typec_fw_init(struct max77705_typec *d)
 			dev_dbg(d->dev, "opcode %02x %02x -> %02x\n",
 				seq[i][0], seq[i][1], ret);
 	}
+
+	/*
+	 * Samsung sends these only from a sysfs test control, never at init,
+	 * so nothing is sent unless asked for. The data byte of 0x54 is shared
+	 * with the auto VBUS control.
+	 */
+	if (water_detect == 0 || water_detect == 1) {
+		u8 data = water_detect ? 0x03 : 0x02;
+
+		ret = max77705_typec_opcode(d, OPCODE_SAMSUNG_FACTORY_TEST, data);
+		if (ret < 0)
+			dev_warn(d->dev, "water detect %s failed: %d\n",
+				 water_detect ? "on" : "off", ret);
+		else
+			dev_info(d->dev, "water detect %s requested\n",
+				 water_detect ? "on" : "off");
+	}
 }
 
 /* Caller holds d->lock. */
-static void max77705_typec_sysmsg(struct max77705_typec *d)
+static bool max77705_typec_sysmsg(struct max77705_typec *d)
 {
 	int sysmsg = rd(d->usbc, USBC_REG_USBC_STATUS2);
 
+	if (d->shut_down)
+		return false;
 	if (sysmsg == SYSMSG_BOOT_WDT || sysmsg == SYSMSG_BOOT_POR) {
 		dev_warn(d->dev, "USBC reset (sysmsg=%02x); re-initializing\n",
 			 sysmsg);
 		max77705_typec_fw_init(d);
+		return true;
 	}
+	return false;
 }
 
 static void max77705_typec_set_vbus(struct max77705_typec *d, bool on)
@@ -644,7 +692,25 @@ static int max77705_typec_read_status(struct max77705_typec *d)
 	d->pd1 = pd1;
 	d->bc = bc;
 	d->ccstat = cc0 & CC_STAT;
+	if (!!(cc1 & CC_CONNSTAT) != d->water) {
+		d->water = !d->water;
+		dev_warn(d->dev, "moisture state %s\n",
+			 d->water ? "reported by the controller" : "cleared");
+	}
 	return 0;
+}
+
+/* Queue a reset if the controller sits in the moisture state. Holds d->lock. */
+static void max77705_typec_water_check(struct max77705_typec *d)
+{
+	unsigned long delay = msecs_to_jiffies(WATER_SETTLE_MS);
+
+	if (!water_reset || !d->water_armed || !d->water ||
+	    d->ccstat != CC_NO_CONNECTION || d->water_resets >= WATER_RESET_MAX)
+		return;
+	if (d->water_resets && time_before(jiffies + delay, d->water_next))
+		delay = d->water_next - jiffies;
+	schedule_delayed_work(&d->water_work, delay);
 }
 
 /*
@@ -671,6 +737,8 @@ static void max77705_typec_update(struct max77705_typec *d, const char *why)
 	u8 prev_cc = d->ccstat, prev_pd1 = d->pd1;
 
 	mutex_lock(&d->lock);
+	if (d->shut_down)
+		goto out;
 	if (max77705_typec_read_status(d)) {
 		dev_err(d->dev, "status read failed\n");
 		goto out;
@@ -687,6 +755,7 @@ static void max77705_typec_update(struct max77705_typec *d, const char *why)
 	if (d->pd_raised && d->ccstat != CC_SINK &&
 	    !max77705_typec_charger_vbus(d, PD_MIN_MV))
 		d->pd_raised = false;
+	max77705_typec_water_check(d);
 out:
 	mutex_unlock(&d->lock);
 }
@@ -1052,6 +1121,92 @@ static const struct file_operations max77705_typec_pd_request_fops = {
 	.write = max77705_typec_pd_request_write,
 };
 
+/*
+ * Reset the USB-C controller and re-initialize it. Between pd_begin() and
+ * pd_end(); the latter reads the state the restarted firmware reports.
+ */
+static int max77705_typec_reset_ic(struct max77705_typec *d)
+{
+	int ret, uic;
+
+	if (d->shut_down)
+		return -ESHUTDOWN;
+
+	/* the restart forgets the partner, so drop ours first */
+	d->ccstat = CC_NO_CONNECTION;
+	d->cc0 = 0;
+	d->pd1 = 0;
+	max77705_typec_apply(d);
+
+	ret = wr(d->usbc, USBC_REG_SW_RESET, USBC_SW_RESET_CMD);
+	if (ret < 0) {
+		dev_err(d->dev, "USBC reset write failed: %d\n", ret);
+		return ret;
+	}
+	msleep(USBC_SW_RESET_MS);
+
+	/*
+	 * Re-initialize here: the mailbox commands that follow would consume
+	 * the clear-on-read SYSMSG flag before the IRQ thread sees it.
+	 */
+	uic = rd(d->usbc, USBC_REG_UIC_INT);
+	if (uic < 0)
+		dev_warn(d->dev, "no answer after reset: %d\n", uic);
+	if (!max77705_typec_sysmsg(d))
+		max77705_typec_fw_init(d);
+	return 0;
+}
+
+static void max77705_typec_water_work(struct work_struct *work)
+{
+	struct max77705_typec *d = container_of(work, struct max77705_typec,
+						water_work.work);
+
+	max77705_typec_pd_begin(d);
+	if (water_reset && d->water_armed && !max77705_typec_read_status(d) &&
+	    d->water && d->ccstat == CC_NO_CONNECTION &&
+	    d->water_resets < WATER_RESET_MAX &&
+	    (!d->water_resets || time_after_eq(jiffies, d->water_next))) {
+		d->water_resets++;
+		d->water_next = jiffies + WATER_RESET_INTERVAL;
+		dev_warn(d->dev, "moisture state on an idle port: resetting controller (%u of %d)\n",
+			 d->water_resets, WATER_RESET_MAX);
+		max77705_typec_reset_ic(d);
+	}
+	/* queues the next attempt if the state persists */
+	max77705_typec_pd_end(d);
+}
+
+/* One reset by hand, whatever the state and without counting it. */
+static ssize_t max77705_typec_reset_write(struct file *file,
+					  const char __user *buf,
+					  size_t count, loff_t *ppos)
+{
+	struct max77705_typec *d = file->private_data;
+	int ret;
+
+	max77705_typec_pd_begin(d);
+	dev_info(d->dev, "manual controller reset\n");
+	ret = max77705_typec_reset_ic(d);
+	max77705_typec_pd_end(d);
+	return ret ? ret : count;
+}
+
+static const struct file_operations max77705_typec_reset_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = max77705_typec_reset_write,
+};
+
+/* Stop water_work from being queued again, then wait for it. */
+static void max77705_typec_water_stop(struct max77705_typec *d)
+{
+	mutex_lock(&d->lock);
+	d->water_armed = false;
+	mutex_unlock(&d->lock);
+	cancel_delayed_work_sync(&d->water_work);
+}
+
 static int max77705_typec_state_show(struct seq_file *s, void *unused)
 {
 	struct max77705_typec *d = s->private;
@@ -1059,6 +1214,7 @@ static int max77705_typec_state_show(struct seq_file *s, void *unused)
 	mutex_lock(&d->lock);
 	seq_printf(s, "ccstat %u (%s)\ncc_status0 %02x\ncc_status1 %02x\npd_status0 %02x\npd_status1 %02x\nbc_status %02x\n",
 		   d->ccstat, ccstat_names[d->ccstat], d->cc0, d->cc1, d->pd0, d->pd1, d->bc);
+	seq_printf(s, "water %d\nwater_resets %u\n", d->water, d->water_resets);
 	seq_printf(s, "altmode %u dp_modes %08x\n", d->altmode_state, d->dp_mode_vdo);
 	seq_printf(s, "role %d\norient %d\nvbus %d\nirqs %u\nintsrc %02x mask %02x\nint_m %02x %02x %02x %02x\n",
 		   d->role, d->orient, d->vbus_on, d->irqs,
@@ -1098,6 +1254,7 @@ static int max77705_typec_probe(struct i2c_client *client)
 	d->orient = TYPEC_ORIENTATION_NONE;
 	mutex_init(&d->lock);
 	INIT_DELAYED_WORK(&d->altmode_work, max77705_typec_altmode_work);
+	INIT_DELAYED_WORK(&d->water_work, max77705_typec_water_work);
 	i2c_set_clientdata(client, d);
 
 	d->usbc = devm_i2c_new_dummy_device(dev, client->adapter, USBC_I2C_ADDR);
@@ -1172,6 +1329,16 @@ static int max77705_typec_probe(struct i2c_client *client)
 	debugfs_create_file("srccap", 0400, d->dbg, d, &max77705_typec_srccap_fops);
 	debugfs_create_file("pd_request", 0200, d->dbg, d,
 			    &max77705_typec_pd_request_fops);
+	debugfs_create_file("reset", 0200, d->dbg, d, &max77705_typec_reset_fops);
+
+	/*
+	 * Only now that the IRQ is requested may water_work disable it. The
+	 * moisture state survives a reboot and may raise no interrupt.
+	 */
+	mutex_lock(&d->lock);
+	d->water_armed = true;
+	max77705_typec_water_check(d);
+	mutex_unlock(&d->lock);
 	dev_info(dev, "MAX77705 USB-C hw %02x fw %02x, irq %d, vbus %s, orient_sw %s\n",
 		 hw, fw, client->irq, d->vbus ? "regulator" : "none",
 		 d->orient_sw ? "yes" : "none");
@@ -1194,6 +1361,7 @@ static void max77705_typec_remove(struct i2c_client *client)
 	struct max77705_typec *d = i2c_get_clientdata(client);
 
 	debugfs_remove_recursive(d->dbg);
+	max77705_typec_water_stop(d);
 	cancel_delayed_work_sync(&d->altmode_work);
 	max77705_typec_set_vbus(d, false);
 	if (d->partner)
@@ -1201,6 +1369,45 @@ static void max77705_typec_remove(struct i2c_client *client)
 	typec_unregister_port(d->port);
 	typec_switch_put(d->orient_sw);
 	usb_role_switch_put(d->sw);
+}
+
+/*
+ * Loosely Samsung's shutdown: a port in DP alt mode or host role gets a reset
+ * controller. In the moisture state it is reset only without VBUS.
+ */
+static void max77705_typec_shutdown(struct i2c_client *client)
+{
+	struct max77705_typec *d = i2c_get_clientdata(client);
+	bool reset;
+
+	max77705_typec_water_stop(d);
+	if (client->irq > 0)
+		disable_irq(client->irq);
+	mutex_lock(&d->lock);
+	d->shut_down = true;	/* no more status handling or re-init */
+	mutex_unlock(&d->lock);
+	cancel_delayed_work_sync(&d->altmode_work);
+
+	mutex_lock(&d->lock);
+	if (max77705_typec_read_status(d))
+		goto out;
+	if (d->water)
+		reset = water_reset && !max77705_typec_vbadc(d);
+	else
+		reset = d->altmode_state || d->role == USB_ROLE_HOST;
+	if (!reset)
+		goto out;
+
+	max77705_typec_set_vbus(d, false);
+	wr(d->usbc, USBC_REG_SW_RESET, USBC_SW_RESET_CMD);
+	msleep(USBC_SW_RESET_MS);
+	wr(d->usbc, USBC_REG_PD_INT_M, 0xff);
+	wr(d->usbc, USBC_REG_CC_INT_M, 0xff);
+	wr(d->usbc, USBC_REG_UIC_INT_M, 0xff);
+	wr(d->usbc, USBC_REG_VDM_INT_M, 0xff);
+	rd(d->usbc, USBC_REG_UIC_INT);
+out:
+	mutex_unlock(&d->lock);
 }
 
 static const struct of_device_id max77705_typec_of_match[] = {
@@ -1217,6 +1424,7 @@ static struct i2c_driver max77705_typec_driver = {
 	},
 	.probe = max77705_typec_probe,
 	.remove = max77705_typec_remove,
+	.shutdown = max77705_typec_shutdown,
 };
 module_i2c_driver(max77705_typec_driver);
 
