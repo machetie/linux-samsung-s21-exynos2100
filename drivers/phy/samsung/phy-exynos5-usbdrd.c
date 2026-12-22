@@ -532,6 +532,7 @@ struct exynos5_usbdrd_phy {
 
 	struct typec_switch_dev *sw;
 	enum typec_orientation orientation;
+	bool pipe3_ready;
 	enum phy_mode mode;
 };
 
@@ -1719,6 +1720,11 @@ static void exynos5_usbdrd_gs101_pipe3_init(struct exynos5_usbdrd_phy *phy_drd)
 
 	if (!exynos5_usbdrd_usbdp_g2_v4_pma_check_pll_lock(phy_drd))
 		exynos5_usbdrd_usbdp_g2_v4_pma_check_cdr_lock(phy_drd);
+
+	/* the vendor kernel turns the U3 squelch off again after lock */
+	exynos5_usbdrd_apply_phy_tunes(phy_drd, PTS_PIPE3_POSTLOCK);
+
+	phy_drd->pipe3_ready = true;
 }
 
 static int exynos5_usbdrd_gs101_phy_init(struct phy *phy)
@@ -1912,8 +1918,19 @@ static int exynos5_usbdrd_orien_sw_set(struct typec_switch_dev *sw,
 	scoped_guard(mutex, &phy_drd->phy_mutex) {
 		void __iomem * const regs_base = phy_drd->reg_phy;
 		unsigned int reg;
+		bool changed = phy_drd->orientation != orientation;
 
 		phy_drd->orientation = orientation;
+
+		/*
+		 * unbound: on Exynos 2100 the PHY is kept active (runtime PM is
+		 * forbidden), so the SuperSpeed PMA is set up once at boot, before
+		 * any plug orientation is known. Redo it when a plug arrives so
+		 * the lane mux follows the cable.
+		 */
+		if (changed && phy_drd->pipe3_ready &&
+		    orientation != TYPEC_ORIENTATION_NONE)
+			exynos5_usbdrd_gs101_pipe3_init(phy_drd);
 
 		if (phy_drd->mode != PHY_MODE_USB_HOST) {
 			if (orientation == TYPEC_ORIENTATION_NONE) {

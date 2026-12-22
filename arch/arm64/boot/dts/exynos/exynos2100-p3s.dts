@@ -538,6 +538,10 @@
 };
 
 &usb_dwc3 {
+	/* unbound: USB 3 SuperSpeed (the dtsi caps the port at high-speed, USB2 PHY only) */
+	phys = <&usbdrd_phy 0>, <&usbdrd_phy 1>;
+	phy-names = "usb2-phy", "usb3-phy";
+	maximum-speed = "super-speed";
 	dr_mode = "otg";
 	usb-role-switch;
 	role-switch-default-mode = "peripheral";

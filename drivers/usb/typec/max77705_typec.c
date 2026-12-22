@@ -18,9 +18,12 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
+#include <linux/unaligned.h>
+#include <linux/usb.h>
 #include <linux/usb/role.h>
 #include <linux/usb/typec.h>
 #include <linux/usb/typec_mux.h>
+#include <linux/workqueue.h>
 
 #define PMIC_REG_INTSRC		0x22
 #define PMIC_REG_INTSRC_MASK	0x23
@@ -67,6 +70,7 @@
 #define OPCODE_CTRL1_W			0x06
 #define  CTRL1_COM_USB			0x09
 #define  CTRL1_COM_USB_MANUAL		0x89
+#define OPCODE_VDM_SET_REQ		0x48
 #define OPCODE_SAMSUNG_FACTORY_TEST	0x54
 #define OPCODE_SET_ALTERNATEMODE	0x55
 #define OPCODE_SAMSUNG_FW_AUTOIBUS	0x57
@@ -103,7 +107,25 @@ struct max77705_typec {
 	bool orient_synced;
 	u8 ccstat, cc0, cc1, pd0, pd1, bc;
 	unsigned int irqs;
+	struct delayed_work altmode_work;
+	u8 altmode_state;	/* last step reached, for debugfs */
+	u32 dp_mode_vdo;
 };
+
+/* Structured VDM header, as the MAX77705 mailbox wants it (little endian). */
+#define VDM_HDR(svid, objpos, cmd)	(((u32)(svid) << 16) | BIT(15) | ((objpos) << 8) | (cmd))
+#define VDM_CMD_DISCOVER_IDENTITY	1
+#define VDM_CMD_DISCOVER_SVIDS		2
+#define VDM_CMD_DISCOVER_MODES		3
+#define VDM_CMD_ENTER_MODE		4
+#define VDM_CMD_DP_STATUS		0x10
+#define VDM_CMD_DP_CONFIGURE		0x11
+#define VDM_CMDTYPE(hdr)		(((hdr) >> 6) & 3)
+#define VDM_CMDTYPE_ACK			1
+#define USB_SID_PD			0xff00
+#define USB_SID_DP			0xff01
+#define DP_PIN_C			BIT(2)
+#define DP_PIN_D			BIT(3)
 
 static int rd(struct i2c_client *c, u8 reg)
 {
@@ -143,6 +165,166 @@ static int max77705_typec_opcode(struct max77705_typec *d, u8 opcode, u8 data)
 	if (buf[0] != opcode)
 		return -EIO;
 	return buf[1];
+}
+
+/*
+ * Send one structured VDM to the port partner and fetch the reply.
+ * rx gets the reply VDOs (after the VDM header); returns their count or -errno.
+ * The firmware answers through the same mailbox once the partner has replied.
+ */
+static int max77705_typec_vdm(struct max77705_typec *d, u32 hdr, const u32 *vdo,
+			      int nvdo, u32 *rx, int rxmax)
+{
+	u8 tx[2 + 4 * 3] = { OPCODE_VDM_SET_REQ, 0x08 | (1 + nvdo) };
+	u8 buf[32];
+	int ret, i, try, n;
+	u32 rhdr = 0;
+
+	if (nvdo > 2)
+		return -EINVAL;
+	put_unaligned_le32(hdr, &tx[2]);
+	for (i = 0; i < nvdo; i++)
+		put_unaligned_le32(vdo[i], &tx[6 + 4 * i]);
+
+	mutex_lock(&d->lock);
+	ret = i2c_smbus_write_i2c_block_data(d->usbc, USBC_REG_AP_DATAOUT0,
+					     6 + 4 * nvdo, tx);
+	if (ret >= 0)
+		ret = wr(d->usbc, USBC_REG_AP_DATAOUT32, 0x00);
+	for (try = 0; ret >= 0 && try < 5; try++) {
+		msleep(200);
+		ret = i2c_smbus_read_i2c_block_data(d->usbc, USBC_REG_AP_DATAIN0,
+						    sizeof(buf), buf);
+		if (ret < 6)
+			continue;
+		rhdr = get_unaligned_le32(&buf[2]);
+		if (buf[0] == OPCODE_VDM_SET_REQ && (rhdr & 0x1f) == (hdr & 0x1f) &&
+		    VDM_CMDTYPE(rhdr) != 0)
+			break;
+		ret = 0;
+	}
+	mutex_unlock(&d->lock);
+	if (ret < 0)
+		return ret;
+	if (try == 5)
+		return -ETIMEDOUT;
+	if (VDM_CMDTYPE(rhdr) != VDM_CMDTYPE_ACK)
+		return -ECONNREFUSED;
+	n = min_t(int, (ret - 6) / 4, rxmax);
+	for (i = 0; i < n; i++)
+		rx[i] = get_unaligned_le32(&buf[6 + 4 * i]);
+	return n;
+}
+
+/*
+ * Docks such as the Dell WD22TB4 keep their USB hub detached until the host
+ * (DFP) has entered an alternate mode. When we are data host but power sink
+ * the firmware does not run discovery itself, so do it here: discover, and if
+ * the partner offers DisplayPort, enter it and select a pin assignment that
+ * keeps USB 3 on two lanes (D), else four-lane DP (C). No DP signal is driven;
+ * this only tells the dock which role its lanes have.
+ */
+static int dp_altmode = 1;
+module_param(dp_altmode, int, 0644);
+MODULE_PARM_DESC(dp_altmode,
+		 "DisplayPort alt mode entry as sink + data host: 0 never, 1 only if no USB device showed up (default), 2 always");
+
+static int max77705_typec_usb_dev_seen(struct usb_device *udev, void *data)
+{
+	if (udev->parent)
+		*(bool *)data = true;
+	return 0;
+}
+
+static void max77705_typec_altmode_work(struct work_struct *work)
+{
+	struct max77705_typec *d = container_of(work, struct max77705_typec,
+						altmode_work.work);
+	u32 rx[6], cfg, pins;
+	bool dp = false;
+	int n, i;
+
+	if (d->role != USB_ROLE_HOST || d->ccstat != CC_SINK)
+		return;
+
+	if (!dp_altmode)
+		return;
+	if (dp_altmode == 1) {
+		bool seen = false;
+
+		/*
+		 * A plain hub or dock enumerates by itself; entering DisplayPort
+		 * there only takes lanes away from USB 3.
+		 */
+		usb_for_each_dev(&seen, max77705_typec_usb_dev_seen);
+		if (seen) {
+			dev_info(d->dev, "altmode: USB devices present, DisplayPort entry skipped\n");
+			return;
+		}
+	}
+
+	d->altmode_state = 1;
+	n = max77705_typec_vdm(d, VDM_HDR(USB_SID_PD, 0, VDM_CMD_DISCOVER_IDENTITY),
+			       NULL, 0, rx, ARRAY_SIZE(rx));
+	if (n < 0) {
+		dev_info(d->dev, "altmode: no Discover Identity reply (%d)\n", n);
+		return;
+	}
+	if (n >= 3)
+		dev_info(d->dev, "altmode: partner %04x:%04x\n",
+			 rx[0] & 0xffff, rx[2] >> 16);
+
+	d->altmode_state = 2;
+	n = max77705_typec_vdm(d, VDM_HDR(USB_SID_PD, 0, VDM_CMD_DISCOVER_SVIDS),
+			       NULL, 0, rx, ARRAY_SIZE(rx));
+	for (i = 0; i < n; i++)
+		if ((rx[i] & 0xffff) == USB_SID_DP || (rx[i] >> 16) == USB_SID_DP)
+			dp = true;
+	if (!dp) {
+		dev_info(d->dev, "altmode: partner has no DisplayPort mode (%d)\n", n);
+		return;
+	}
+
+	d->altmode_state = 3;
+	n = max77705_typec_vdm(d, VDM_HDR(USB_SID_DP, 0, VDM_CMD_DISCOVER_MODES),
+			       NULL, 0, rx, ARRAY_SIZE(rx));
+	if (n < 1) {
+		dev_info(d->dev, "altmode: Discover Modes failed (%d)\n", n);
+		return;
+	}
+	d->dp_mode_vdo = rx[0];
+
+	d->altmode_state = 4;
+	n = max77705_typec_vdm(d, VDM_HDR(USB_SID_DP, 1, VDM_CMD_ENTER_MODE),
+			       NULL, 0, rx, ARRAY_SIZE(rx));
+	if (n < 0) {
+		dev_info(d->dev, "altmode: Enter Mode failed (%d)\n", n);
+		return;
+	}
+
+	d->altmode_state = 5;
+	cfg = 0x1;	/* DFP_D connected */
+	max77705_typec_vdm(d, VDM_HDR(USB_SID_DP, 1, VDM_CMD_DP_STATUS), &cfg, 1,
+			   rx, ARRAY_SIZE(rx));
+
+	pins = ((d->dp_mode_vdo >> 8) | (d->dp_mode_vdo >> 16)) & 0xff;
+	if (pins & DP_PIN_D)
+		pins = DP_PIN_D;
+	else if (pins & DP_PIN_C)
+		pins = DP_PIN_C;
+	else
+		pins = 0;
+	if (pins) {
+		d->altmode_state = 6;
+		cfg = (pins << 8) | 0x06;	/* UFP_U as UFP_D, DP v1.3 signalling */
+		n = max77705_typec_vdm(d, VDM_HDR(USB_SID_DP, 1, VDM_CMD_DP_CONFIGURE),
+				       &cfg, 1, rx, ARRAY_SIZE(rx));
+		if (n < 0)
+			dev_info(d->dev, "altmode: DP Configure failed (%d)\n", n);
+	}
+	d->altmode_state = 7;
+	dev_info(d->dev, "altmode: DisplayPort mode entered (modes %08x, pin %s)\n",
+		 d->dp_mode_vdo, pins == DP_PIN_D ? "D" : pins == DP_PIN_C ? "C" : "-");
 }
 
 static void max77705_typec_fw_init(struct max77705_typec *d)
@@ -297,6 +479,15 @@ static void max77705_typec_apply(struct max77705_typec *d)
 	if (!source)
 		max77705_typec_set_vbus(d, false);
 
+	if (role == USB_ROLE_HOST && d->ccstat == CC_SINK) {
+		if (!d->altmode_state) {
+			d->altmode_state = 1;
+			schedule_delayed_work(&d->altmode_work, msecs_to_jiffies(3000));
+		}
+	} else {
+		d->altmode_state = 0;
+	}
+
 	max77705_typec_sync_class(d, role, source);
 }
 
@@ -381,6 +572,7 @@ static int max77705_typec_state_show(struct seq_file *s, void *unused)
 	mutex_lock(&d->lock);
 	seq_printf(s, "ccstat %u (%s)\ncc_status0 %02x\ncc_status1 %02x\npd_status0 %02x\npd_status1 %02x\nbc_status %02x\n",
 		   d->ccstat, ccstat_names[d->ccstat], d->cc0, d->cc1, d->pd0, d->pd1, d->bc);
+	seq_printf(s, "altmode %u dp_modes %08x\n", d->altmode_state, d->dp_mode_vdo);
 	seq_printf(s, "role %d\norient %d\nvbus %d\nirqs %u\nintsrc %02x mask %02x\nint_m %02x %02x %02x %02x\n",
 		   d->role, d->orient, d->vbus_on, d->irqs,
 		   rd(d->top, PMIC_REG_INTSRC), rd(d->top, PMIC_REG_INTSRC_MASK),
@@ -418,6 +610,7 @@ static int max77705_typec_probe(struct i2c_client *client)
 	d->role = USB_ROLE_NONE;
 	d->orient = TYPEC_ORIENTATION_NONE;
 	mutex_init(&d->lock);
+	INIT_DELAYED_WORK(&d->altmode_work, max77705_typec_altmode_work);
 	i2c_set_clientdata(client, d);
 
 	d->usbc = devm_i2c_new_dummy_device(dev, client->adapter, USBC_I2C_ADDR);
@@ -494,6 +687,7 @@ static int max77705_typec_probe(struct i2c_client *client)
 	return 0;
 
 unreg_port:
+	cancel_delayed_work_sync(&d->altmode_work);
 	if (d->partner)
 		typec_unregister_partner(d->partner);
 	typec_unregister_port(d->port);
@@ -509,6 +703,7 @@ static void max77705_typec_remove(struct i2c_client *client)
 	struct max77705_typec *d = i2c_get_clientdata(client);
 
 	debugfs_remove_recursive(d->dbg);
+	cancel_delayed_work_sync(&d->altmode_work);
 	max77705_typec_set_vbus(d, false);
 	if (d->partner)
 		typec_unregister_partner(d->partner);
