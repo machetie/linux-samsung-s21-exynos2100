@@ -804,6 +804,10 @@
 		/* CPU zones are polled; their cooling maps come from exynos2100.dtsi. */
 		/* gpu-thermal below owns sensor 3. */
 		/delete-node/ g3d-thermal;
+		/* hot-only zones with untested firmware requests: off for first boot */
+		/delete-node/ isp-thermal;
+		/delete-node/ npu-thermal;
+		/delete-node/ cp-thermal;
 
 		big-thermal {
 			polling-delay-passive = <50>;
