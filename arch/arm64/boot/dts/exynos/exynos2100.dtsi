@@ -1271,6 +1271,21 @@
 			};
 		};
 
+		/*
+		 * unbound: cluster 0 watchdog. The stock DT clocks it from OSCCLK
+		 * (26 MHz); its gate lives in CMU_PERIS, which has no driver here
+		 * and is left running by the boot firmware.
+		 */
+		watchdog_cl0: watchdog@10050000 {
+			compatible = "samsung,exynos2100-wdt";
+			reg = <0x10050000 0x100>;
+			interrupts = <GIC_SPI 941 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&oscclk>;
+			clock-names = "watchdog";
+			samsung,syscon-phandle = <&pmu_system_controller>;
+			timeout-sec = <30>;
+		};
+
 		pmu_system_controller: system-controller@15860000 {
 			compatible = "samsung,exynos2100-pmu", "syscon", "simple-mfd";
 			reg = <0x15860000 0x10000>;
