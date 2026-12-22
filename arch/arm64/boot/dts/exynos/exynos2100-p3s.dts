@@ -262,6 +262,20 @@
 			no-map;
 		};
 
+		/*
+		 * Default CMA (display buffers). Placed by memblock inside
+		 * 0xa0000000-0xafffffff: below 4 GiB, clear of all carveouts, and
+		 * within the range stock uses for its reusable heaps.
+		 */
+		linux,cma {
+			compatible = "shared-dma-pool";
+			reusable;
+			size = <0x4000000>;
+			alignment = <0x400000>;
+			alloc-ranges = <0x00 0xa0000000 0x10000000>;
+			linux,cma-default;
+		};
+
 		ramoops@8f000000 {
 			compatible = "ramoops";
 			reg = <0x00 0x8f000000 0x40000>;
