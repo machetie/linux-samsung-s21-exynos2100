@@ -215,12 +215,55 @@ static void psci_idle_init_cpuhp(void)
 		pr_warn("Failed %d while setup cpuhp state\n", err);
 }
 
+/*
+ * p3s diagnostic: say why a state was rejected, once per CPU per cause.
+ * Bit 0 is a cpu_pm_enter() failure, bit 1 + n is PSCI return code -n.
+ */
+static DEFINE_PER_CPU(unsigned long, psci_idle_warned);
+
+static bool psci_idle_first_warning(unsigned int cause)
+{
+	unsigned long mask = BIT(min(cause, BITS_PER_LONG - 1U));
+
+	if (__this_cpu_read(psci_idle_warned) & mask)
+		return false;
+
+	__this_cpu_or(psci_idle_warned, mask);
+	return true;
+}
+
 static __cpuidle int psci_enter_idle_state(struct cpuidle_device *dev,
 					   struct cpuidle_driver *drv, int idx)
 {
 	u32 *state = __this_cpu_read(psci_cpuidle_data.psci_states);
+	int ret, raw;
 
-	return CPU_PM_CPU_IDLE_ENTER_PARAM_RCU(psci_cpu_suspend_enter, idx, state[idx]);
+	if (!idx) {
+		cpu_do_idle();
+		return idx;
+	}
+
+	ret = cpu_pm_enter();
+	if (ret) {
+		if (psci_idle_first_warning(0))
+			pr_warn("CPU%d state %d: cpu_pm_enter() failed: %d\n",
+				dev->cpu, idx, ret);
+		return -1;
+	}
+
+	ret = psci_cpu_suspend_enter(state[idx]);
+	raw = ret ? psci_cpu_suspend_last_raw() : 0;
+
+	cpu_pm_exit();
+
+	if (!ret)
+		return idx;
+
+	if (psci_idle_first_warning(1 - min(raw, 0)))
+		pr_warn("CPU%d state %d (%#x): PSCI CPU_SUSPEND firmware returned %d, errno %d\n",
+			dev->cpu, idx, state[idx], raw, ret);
+
+	return -1;
 }
 
 static const struct of_device_id psci_idle_state_match[] = {

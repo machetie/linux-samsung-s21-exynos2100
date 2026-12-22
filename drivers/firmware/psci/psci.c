@@ -77,6 +77,8 @@ struct psci_0_1_function_ids get_psci_0_1_function_ids(void)
 				PSCI_1_0_EXT_POWER_STATE_TYPE_MASK)
 
 static u32 psci_cpu_suspend_feature;
+/* p3s diagnostic: raw firmware return of the last CPU_SUSPEND that came back */
+static DEFINE_PER_CPU(int, psci_cpu_suspend_raw);
 static bool psci_system_reset2_supported;
 static bool psci_system_off2_hibernate_supported;
 
@@ -179,7 +181,13 @@ __psci_cpu_suspend(u32 fn, u32 state, unsigned long entry_point)
 	int err;
 
 	err = invoke_psci_fn(fn, state, entry_point, 0);
+	__this_cpu_write(psci_cpu_suspend_raw, err);
 	return psci_to_linux_errno(err);
+}
+
+int psci_cpu_suspend_last_raw(void)
+{
+	return __this_cpu_read(psci_cpu_suspend_raw);
 }
 
 static __always_inline int
@@ -598,6 +606,7 @@ static void __init psci_init_cpu_suspend(void)
 
 	if (feature != PSCI_RET_NOT_SUPPORTED)
 		psci_cpu_suspend_feature = feature;
+	pr_info("CPU_SUSPEND features: %d\n", feature);
 }
 
 /*

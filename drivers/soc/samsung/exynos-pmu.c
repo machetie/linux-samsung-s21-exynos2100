@@ -13,6 +13,9 @@
 #include <linux/of_address.h>
 #include <linux/mfd/core.h>
 #include <linux/mfd/syscon.h>
+#include <linux/io.h>
+#include <linux/moduleparam.h>
+#include <linux/smp.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/delay.h>
@@ -469,6 +472,188 @@ static int setup_cpuhp_and_cpuidle(struct device *dev)
 	register_reboot_notifier(&exynos_cpupm_reboot_nb);
 	return 0;
 }
+
+/*
+ * Exynos 2100 CPU idle (core power-down) handshake, ported from the vendor
+ * cal-if (pmucal_cpu_disable()/pmucal_cpu_enable() and the arming write in
+ * exynos-cpupm). Same CPU_INFORM and PMU_INTR_GEN layout as gs101, but the PMU
+ * takes plain MMIO writes. The exynos2100 PMU node is deliberately not bound by
+ * this driver, and there are no CPU hotplug callbacks: CPU idle entry and exit
+ * only.
+ *
+ * Off until "exynos_pmu.exynos2100_c2" is set to Y at run time; it cannot be
+ * turned off again short of a reboot.
+ */
+#define EXYNOS2100_PMU_INTR_GEN_PA	0x15870000
+#define EXYNOS2100_NSCODE_PA		0xbffff000
+#define EXYNOS2100_CPU_STATE_SPARE	0x54
+#define EXYNOS2100_CPU_STATE_ARMED	0xbabecafe
+
+static DEFINE_RAW_SPINLOCK(exynos2100_c2_lock);
+static void __iomem *exynos2100_pmu_base;
+static void __iomem *exynos2100_intr_base;
+static bool exynos2100_c2_armed;
+static bool exynos2100_c2_inreboot;
+
+static void exynos2100_c2_update_enable(u32 offset, u32 mask, u32 val)
+{
+	u32 reg = readl_relaxed(exynos2100_intr_base + offset);
+
+	writel_relaxed((reg & ~mask) | val, exynos2100_intr_base + offset);
+}
+
+static void exynos2100_c2_clear_pend(u32 upend, u32 clear, u32 mask)
+{
+	if (readl_relaxed(exynos2100_intr_base + upend) & mask)
+		writel_relaxed(mask, exynos2100_intr_base + clear);
+}
+
+static void exynos2100_c2_enter(unsigned int cpu)
+{
+	writel_relaxed(CPU_INFORM_C2,
+		       exynos2100_pmu_base + GS101_CPU_INFORM(cpu));
+	exynos2100_c2_update_enable(GS101_GRP2_INTR_BID_ENABLE, BIT(cpu),
+				    BIT(cpu));
+	exynos2100_c2_clear_pend(GS101_GRP1_INTR_BID_UPEND,
+				 GS101_GRP1_INTR_BID_CLEAR, BIT(cpu));
+	exynos2100_c2_clear_pend(GS101_GRP1_INTR_BID_UPEND,
+				 GS101_GRP1_INTR_BID_CLEAR, BIT(cpu + 8));
+}
+
+static void exynos2100_c2_exit(unsigned int cpu)
+{
+	writel_relaxed(CPU_INFORM_CLEAR,
+		       exynos2100_pmu_base + GS101_CPU_INFORM(cpu));
+	exynos2100_c2_update_enable(GS101_GRP2_INTR_BID_ENABLE, BIT(cpu), 0);
+	exynos2100_c2_clear_pend(GS101_GRP2_INTR_BID_UPEND,
+				 GS101_GRP2_INTR_BID_CLEAR, BIT(cpu));
+}
+
+static int exynos2100_c2_pm_notify(struct notifier_block *nb,
+				   unsigned long action, void *v)
+{
+	unsigned int cpu = smp_processor_id();
+
+	raw_spin_lock(&exynos2100_c2_lock);
+	switch (action) {
+	case CPU_PM_ENTER:
+		if (!exynos2100_c2_inreboot)
+			exynos2100_c2_enter(cpu);
+		break;
+	case CPU_PM_ENTER_FAILED:
+	case CPU_PM_EXIT:
+		exynos2100_c2_exit(cpu);
+		break;
+	}
+	raw_spin_unlock(&exynos2100_c2_lock);
+
+	return NOTIFY_OK;
+}
+
+static struct notifier_block exynos2100_c2_pm_nb = {
+	.notifier_call = exynos2100_c2_pm_notify,
+	.priority = INT_MAX,
+};
+
+static int exynos2100_c2_reboot_notify(struct notifier_block *nb,
+				       unsigned long event, void *v)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&exynos2100_c2_lock, flags);
+	exynos2100_c2_inreboot = true;
+	raw_spin_unlock_irqrestore(&exynos2100_c2_lock, flags);
+
+	return NOTIFY_OK;
+}
+
+static struct notifier_block exynos2100_c2_reboot_nb = {
+	.notifier_call = exynos2100_c2_reboot_notify,
+	.priority = INT_MAX,
+};
+
+static void exynos2100_c2_kick(void *unused)
+{
+}
+
+static int exynos2100_c2_arm(void)
+{
+	struct device_node *np __free(device_node) =
+		of_find_compatible_node(NULL, NULL, "samsung,exynos2100-pmu");
+	void __iomem *nscode;
+	unsigned long flags;
+	unsigned int cpu;
+	int ret = -ENOMEM;
+
+	if (!np)
+		return -ENODEV;
+
+	exynos2100_pmu_base = of_iomap(np, 0);
+	exynos2100_intr_base = ioremap(EXYNOS2100_PMU_INTR_GEN_PA, SZ_4K);
+	nscode = ioremap(EXYNOS2100_NSCODE_PA, SZ_4K);
+	if (!exynos2100_pmu_base || !exynos2100_intr_base || !nscode)
+		goto unmap;
+
+	/* Start from the powered-on settings, as the vendor probe does */
+	raw_spin_lock_irqsave(&exynos2100_c2_lock, flags);
+	for_each_online_cpu(cpu)
+		exynos2100_c2_exit(cpu);
+	raw_spin_unlock_irqrestore(&exynos2100_c2_lock, flags);
+
+	ret = cpu_pm_register_notifier(&exynos2100_c2_pm_nb);
+	if (ret)
+		goto unmap;
+	register_reboot_notifier(&exynos2100_c2_reboot_nb);
+
+	/*
+	 * The firmware runs the power off sequence only once CPU_STATE_SPARE is
+	 * filled. Wake every CPU first, so that none is left in an entry that
+	 * skipped the notifier.
+	 */
+	smp_call_function(exynos2100_c2_kick, NULL, 1);
+	writel(EXYNOS2100_CPU_STATE_ARMED, nscode + EXYNOS2100_CPU_STATE_SPARE);
+	iounmap(nscode);
+
+	exynos2100_c2_armed = true;
+	pr_info("exynos-pmu: exynos2100 CPU idle handshake armed\n");
+	return 0;
+
+unmap:
+	if (nscode)
+		iounmap(nscode);
+	if (exynos2100_intr_base)
+		iounmap(exynos2100_intr_base);
+	if (exynos2100_pmu_base)
+		iounmap(exynos2100_pmu_base);
+	return ret;
+}
+
+static int exynos2100_c2_set(const char *val, const struct kernel_param *kp)
+{
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(val, &enable);
+	if (ret)
+		return ret;
+
+	if (enable == exynos2100_c2_armed)
+		return 0;
+	if (!enable)
+		return -EBUSY;
+	/* Too early to map anything when given on the command line */
+	if (system_state != SYSTEM_RUNNING)
+		return -EBUSY;
+
+	return exynos2100_c2_arm();
+}
+
+static const struct kernel_param_ops exynos2100_c2_ops = {
+	.set = exynos2100_c2_set,
+	.get = param_get_bool,
+};
+module_param_cb(exynos2100_c2, &exynos2100_c2_ops, &exynos2100_c2_armed, 0644);
+MODULE_PARM_DESC(exynos2100_c2, "Arm the Exynos 2100 core power-down handshake (one way)");
 
 static int exynos_pmu_probe(struct platform_device *pdev)
 {
