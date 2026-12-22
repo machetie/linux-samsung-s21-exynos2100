@@ -115,6 +115,7 @@ config TYPEC_MAX77705
 	depends on I2C
 	depends on USB_ROLE_SWITCH
 	depends on REGULATOR || !REGULATOR
+	depends on POWER_SUPPLY
 	help
 	  Say Y or M here if your system has a Maxim MAX77705 companion PMIC
 	  with integrated USB Type-C / MUIC / PDIC firmware controller.

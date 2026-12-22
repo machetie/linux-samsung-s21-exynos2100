@@ -9,6 +9,8 @@
 #ifndef __MAX77705_CHARGER_H
 #define __MAX77705_CHARGER_H __FILE__
 
+#include <linux/mutex.h>
+
 #include <linux/regmap.h>
 
 /* MAX77705_CHG_REG_CHG_INT */
@@ -130,6 +132,11 @@
 #define MAX77705_CURRENT_CHG_STEP	50000
 #define MAX77705_CURRENT_CHGIN_MIN	100000
 #define MAX77705_CURRENT_CHGIN_MAX	3200000
+/* vendor MINIMUM_INPUT_CURRENT, 300 mA, as a CHGIN_LIM code */
+#define MAX77705_CHGIN_LIM_AICL_MIN	(300 / 25 - 1)
+#define MAX77705_VBUS_DEFAULT_UV	5000000
+/* 15 W (stock pd_charging_charge_power) as uW; divided by mV gives mA */
+#define MAX77705_PD_MAX_UW_PER_MV	15000000
 
 enum max77705_field_idx {
 	MAX77705_CHGPROT,
@@ -191,6 +198,8 @@ struct max77705_charger_data {
 	struct power_supply	*psy_chg;
 	int			last_online;
 	int			last_status;
+	struct mutex		input_lock;	/* CHGIN_LIM and vbus_max_uv */
+	int			vbus_max_uv;
 };
 
 #endif /* __MAX77705_CHARGER_H */

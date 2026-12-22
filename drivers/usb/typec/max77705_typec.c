@@ -17,6 +17,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/power_supply.h>
 #include <linux/regulator/consumer.h>
 #include <linux/unaligned.h>
 #include <linux/usb.h>
@@ -48,6 +49,7 @@
 #define USBC_REG_BC_STATUS	0x08
 #define  BC_VBUSDET		BIT(7)
 #define  BC_CHGTYP		GENMASK(1, 0)
+#define  STATUS1_VBADC		GENMASK(7, 4)
 #define USBC_REG_CC_STATUS0	0x0a
 #define  CC_PINSTAT		GENMASK(7, 6)
 #define  CC_ISTAT		GENMASK(5, 4)
@@ -70,10 +72,41 @@
 #define OPCODE_CTRL1_W			0x06
 #define  CTRL1_COM_USB			0x09
 #define  CTRL1_COM_USB_MANUAL		0x89
+#define OPCODE_CURRENT_SRCCAP		0x30
+#define OPCODE_SRCCAP_REQUEST		0x32
 #define OPCODE_VDM_SET_REQ		0x48
 #define OPCODE_SAMSUNG_FACTORY_TEST	0x54
 #define OPCODE_SET_ALTERNATEMODE	0x55
 #define OPCODE_SAMSUNG_FW_AUTOIBUS	0x57
+
+/* USB PD power data objects */
+#define PDO_TYPE			GENMASK(31, 30)
+#define  PDO_TYPE_FIXED			0
+#define  PDO_TYPE_BATTERY		1
+#define  PDO_TYPE_VARIABLE		2
+#define  PDO_TYPE_APDO			3
+#define PDO_FIXED_VOLT			GENMASK(19, 10)		/* 50 mV */
+#define PDO_FIXED_CURR			GENMASK(9, 0)		/* 10 mA */
+#define PDO_VAR_MAX_VOLT		GENMASK(29, 20)		/* 50 mV */
+#define PDO_APDO_MAX_VOLT		GENMASK(24, 17)		/* 100 mV */
+#define PDO_APDO_MIN_VOLT		GENMASK(15, 8)		/* 100 mV */
+#define PDO_APDO_CURR			GENMASK(6, 0)		/* 50 mA */
+
+#define MAX77705_MAX_PDO		7
+#define SRCCAP_LEN			(2 + 4 * MAX77705_MAX_PDO)
+
+/* Limits from Samsung's kernel and the stock p3s battery device tree */
+#define PD_MIN_MV			5000	/* DEFAULT_VOLTAGE */
+#define PD_MAX_MV			9000	/* AVAILABLE_VOLTAGE, max_input_voltage */
+#define PD_MAX_MA			3000	/* max_input_current */
+#define PD_MAX_MW			15000	/* pd_charging_charge_power */
+
+#define CHARGER_PSY_NAME		"max77705-charger"
+
+struct max77705_srccap {
+	int num, sel;			/* PDO positions are 1-based */
+	u32 pdo[MAX77705_MAX_PDO];
+};
 
 enum max77705_ccstat {
 	CC_NO_CONNECTION = 0,
@@ -110,6 +143,7 @@ struct max77705_typec {
 	struct delayed_work altmode_work;
 	u8 altmode_state;	/* last step reached, for debugfs */
 	u32 dp_mode_vdo;
+	bool pd_raised;		/* charger holds a VBUS ceiling */
 };
 
 /* Structured VDM header, as the MAX77705 mailbox wants it (little endian). */
@@ -355,6 +389,18 @@ static void max77705_typec_fw_init(struct max77705_typec *d)
 	}
 }
 
+/* Caller holds d->lock. */
+static void max77705_typec_sysmsg(struct max77705_typec *d)
+{
+	int sysmsg = rd(d->usbc, USBC_REG_USBC_STATUS2);
+
+	if (sysmsg == SYSMSG_BOOT_WDT || sysmsg == SYSMSG_BOOT_POR) {
+		dev_warn(d->dev, "USBC reset (sysmsg=%02x); re-initializing\n",
+			 sysmsg);
+		max77705_typec_fw_init(d);
+	}
+}
+
 static void max77705_typec_set_vbus(struct max77705_typec *d, bool on)
 {
 	int ret;
@@ -512,6 +558,25 @@ static int max77705_typec_read_status(struct max77705_typec *d)
 	return 0;
 }
 
+/*
+ * Tell the charger driver the highest voltage VBUS may now have, so it can
+ * keep the input current within PD_MAX_MW.
+ */
+static int max77705_typec_charger_vbus(struct max77705_typec *d, int mv)
+{
+	union power_supply_propval val = { .intval = mv * 1000 };
+	struct power_supply *psy = power_supply_get_by_name(CHARGER_PSY_NAME);
+	int ret;
+
+	if (!psy)
+		return -ENODEV;
+	ret = power_supply_set_property(psy, POWER_SUPPLY_PROP_VOLTAGE_MAX, &val);
+	power_supply_put(psy);
+	if (ret)
+		dev_err(d->dev, "charger VBUS ceiling %d mV failed: %d\n", mv, ret);
+	return ret;
+}
+
 static void max77705_typec_update(struct max77705_typec *d, const char *why)
 {
 	u8 prev_cc = d->ccstat, prev_pd1 = d->pd1;
@@ -530,6 +595,9 @@ static void max77705_typec_update(struct max77705_typec *d, const char *why)
 			 !!(d->pd1 & PD_PSRDY), !!(d->bc & BC_VBUSDET),
 			 FIELD_GET(BC_CHGTYP, d->bc));
 	max77705_typec_apply(d);
+	if (d->pd_raised && d->ccstat != CC_SINK &&
+	    !max77705_typec_charger_vbus(d, PD_MIN_MV))
+		d->pd_raised = false;
 out:
 	mutex_unlock(&d->lock);
 }
@@ -551,15 +619,9 @@ static irqreturn_t max77705_typec_irq(int irq, void *data)
 		return IRQ_NONE;
 
 	if (uic >= 0 && (uic & UIC_INT_SYSMSG)) {
-		int sysmsg = rd(d->usbc, USBC_REG_USBC_STATUS2);
-
-		if (sysmsg == SYSMSG_BOOT_WDT || sysmsg == SYSMSG_BOOT_POR) {
-			dev_warn(d->dev, "USBC reset (sysmsg=%02x); re-initializing\n",
-				 sysmsg);
-			mutex_lock(&d->lock);
-			max77705_typec_fw_init(d);
-			mutex_unlock(&d->lock);
-		}
+		mutex_lock(&d->lock);
+		max77705_typec_sysmsg(d);
+		mutex_unlock(&d->lock);
 	}
 
 	max77705_typec_update(d, "irq");
@@ -592,6 +654,310 @@ static const struct file_operations max77705_typec_retry_fops = {
 	.owner = THIS_MODULE,
 	.open = simple_open,
 	.write = max77705_typec_retry_write,
+};
+
+/*
+ * The IRQ thread reads the clear-on-read UIC_INT, so keep it out while waiting
+ * for a command response. disable_irq() must come before d->lock, which the
+ * thread also takes.
+ */
+static void max77705_typec_pd_begin(struct max77705_typec *d)
+{
+	if (d->top->irq > 0)
+		disable_irq(d->top->irq);
+	mutex_lock(&d->lock);
+}
+
+static void max77705_typec_pd_end(struct max77705_typec *d)
+{
+	mutex_unlock(&d->lock);
+	if (d->top->irq > 0)
+		enable_irq(d->top->irq);
+	/* whatever changed meanwhile may have had its interrupt consumed */
+	max77705_typec_update(d, "pd");
+}
+
+/* One mailbox command and its response. Between pd_begin() and pd_end(). */
+static int max77705_typec_mbox(struct max77705_typec *d, const u8 *tx,
+			       int txlen, u8 *rx, int rxlen)
+{
+	int ret, uic, i;
+
+	ret = rd(d->usbc, USBC_REG_UIC_INT);	/* clear a stale response flag */
+	if (ret < 0)
+		return ret;
+	if (ret & UIC_INT_SYSMSG)
+		max77705_typec_sysmsg(d);
+	ret = i2c_smbus_write_i2c_block_data(d->usbc, USBC_REG_AP_DATAOUT0,
+					     txlen, tx);
+	if (ret >= 0)
+		ret = wr(d->usbc, USBC_REG_AP_DATAOUT32, 0x00);
+	if (ret < 0)
+		return ret;
+
+	for (i = 0; i < 100; i++) {
+		usleep_range(10000, 11000);
+		uic = rd(d->usbc, USBC_REG_UIC_INT);
+		if (uic < 0)
+			return uic;
+		if (uic & UIC_INT_SYSMSG)
+			max77705_typec_sysmsg(d);
+		if (!(uic & UIC_INT_APCMDRESI))
+			continue;
+		ret = i2c_smbus_read_i2c_block_data(d->usbc, USBC_REG_AP_DATAIN0,
+						    rxlen, rx);
+		if (ret < 0)
+			return ret;
+		if (ret == rxlen && rx[0] == tx[0])
+			return 0;
+	}
+	return -ETIMEDOUT;
+}
+
+static int max77705_typec_read_srccap(struct max77705_typec *d,
+				      struct max77705_srccap *cap)
+{
+	static const u8 tx[] = { OPCODE_CURRENT_SRCCAP };
+	u8 rx[SRCCAP_LEN];
+	int ret, i;
+
+	ret = max77705_typec_mbox(d, tx, sizeof(tx), rx, sizeof(rx));
+	if (ret)
+		return ret;
+	cap->num = rx[1] & 0x7;
+	cap->sel = (rx[1] >> 3) & 0x7;
+	for (i = 0; i < cap->num; i++)
+		cap->pdo[i] = get_unaligned_le32(&rx[2 + 4 * i]);
+	return 0;
+}
+
+static unsigned int max77705_typec_vbadc(struct max77705_typec *d)
+{
+	int status = rd(d->usbc, USBC_REG_USBC_STATUS1);
+
+	return status < 0 ? 0 : FIELD_GET(STATUS1_VBADC, status);
+}
+
+/* VBADC is a range code, not a measurement in volts. */
+static const char *max77705_vbadc_name(unsigned int code)
+{
+	static const char * const names[] = {
+		"<3.8V", "3.8-4.5V", "4.5-5.5V", "5.5-6.5V", "6.5-7.5V",
+		"7.5-8.5V", "8.5-9.5V", "9.5-10.5V", "10.5-11.5V",
+		"11.5-12.5V", ">12.5V",
+	};
+
+	return code < ARRAY_SIZE(names) ? names[code] : "unknown";
+}
+
+static int max77705_typec_input_limit(void)
+{
+	union power_supply_propval val;
+	struct power_supply *psy = power_supply_get_by_name(CHARGER_PSY_NAME);
+	int ret;
+
+	if (!psy)
+		return -ENODEV;
+	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+					&val);
+	power_supply_put(psy);
+	return ret ? ret : val.intval;
+}
+
+static void max77705_typec_show_pdo(struct seq_file *s, int pos, u32 pdo)
+{
+	switch (FIELD_GET(PDO_TYPE, pdo)) {
+	case PDO_TYPE_FIXED:
+		seq_printf(s, "pdo %d: fixed %lu mV %lu mA", pos,
+			   FIELD_GET(PDO_FIXED_VOLT, pdo) * 50,
+			   FIELD_GET(PDO_FIXED_CURR, pdo) * 10);
+		break;
+	case PDO_TYPE_VARIABLE:
+		seq_printf(s, "pdo %d: variable %lu-%lu mV %lu mA", pos,
+			   FIELD_GET(PDO_FIXED_VOLT, pdo) * 50,
+			   FIELD_GET(PDO_VAR_MAX_VOLT, pdo) * 50,
+			   FIELD_GET(PDO_FIXED_CURR, pdo) * 10);
+		break;
+	case PDO_TYPE_BATTERY:
+		seq_printf(s, "pdo %d: battery", pos);
+		break;
+	default:
+		seq_printf(s, "pdo %d: apdo %lu-%lu mV %lu mA", pos,
+			   FIELD_GET(PDO_APDO_MIN_VOLT, pdo) * 100,
+			   FIELD_GET(PDO_APDO_MAX_VOLT, pdo) * 100,
+			   FIELD_GET(PDO_APDO_CURR, pdo) * 50);
+		break;
+	}
+	seq_printf(s, " (raw %08x)\n", pdo);
+}
+
+static int max77705_typec_srccap_show(struct seq_file *s, void *unused)
+{
+	struct max77705_typec *d = s->private;
+	struct max77705_srccap cap;
+	unsigned int vbadc = 0;
+	int ret, i;
+
+	max77705_typec_pd_begin(d);
+	ret = max77705_typec_read_status(d);
+	if (!ret && (d->ccstat != CC_SINK || !(d->pd1 & PD_PSRDY)))
+		ret = -ENODATA;
+	if (!ret)
+		ret = max77705_typec_read_srccap(d, &cap);
+	if (!ret)
+		vbadc = max77705_typec_vbadc(d);
+	max77705_typec_pd_end(d);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < cap.num; i++)
+		max77705_typec_show_pdo(s, i + 1, cap.pdo[i]);
+	seq_printf(s, "pdos %d\nselected %d\nvbus_adc %u (%s)\ninput_current_limit_ua %d\n",
+		   cap.num, cap.sel, vbadc, max77705_vbadc_name(vbadc),
+		   max77705_typec_input_limit());
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(max77705_typec_srccap);
+
+/*
+ * Vet the PDO against a fresh capability list, lower the input current limit
+ * as the vendor driver does before a change, and ask the firmware for it.
+ * Between pd_begin() and pd_end().
+ */
+static int max77705_typec_request_pdo(struct max77705_typec *d, int pos)
+{
+	u8 tx[] = { OPCODE_SRCCAP_REQUEST, pos };
+	union power_supply_propval val;
+	struct max77705_srccap cap;
+	struct power_supply *psy;
+	int ret, i, mv, ma, old_mv, limit;
+	unsigned int vbadc;
+	u8 rx[2];
+
+	ret = max77705_typec_read_status(d);
+	if (ret)
+		return ret;
+	if (d->ccstat != CC_SINK || !(d->pd1 & PD_PSRDY))
+		return -ENODEV;
+	ret = max77705_typec_read_srccap(d, &cap);
+	if (ret)
+		return ret;
+	if (!cap.sel || cap.sel > cap.num)
+		return -ENODEV;
+	if (pos < 1 || pos > cap.num)
+		return -EINVAL;
+	/* the vendor driver skips battery PDOs when numbering */
+	for (i = 0; i < pos; i++)
+		if (FIELD_GET(PDO_TYPE, cap.pdo[i]) == PDO_TYPE_BATTERY)
+			return -EOPNOTSUPP;
+	if (FIELD_GET(PDO_TYPE, cap.pdo[pos - 1]) != PDO_TYPE_FIXED ||
+	    FIELD_GET(PDO_TYPE, cap.pdo[cap.sel - 1]) != PDO_TYPE_FIXED)
+		return -EOPNOTSUPP;
+	mv = FIELD_GET(PDO_FIXED_VOLT, cap.pdo[pos - 1]) * 50;
+	ma = FIELD_GET(PDO_FIXED_CURR, cap.pdo[pos - 1]) * 10;
+	old_mv = FIELD_GET(PDO_FIXED_VOLT, cap.pdo[cap.sel - 1]) * 50;
+	if (mv < PD_MIN_MV || mv > PD_MAX_MV)
+		return -ERANGE;
+	ma = min3(ma, PD_MAX_MA, PD_MAX_MW * 1000 / mv);
+	if (ma < 500)
+		return -ERANGE;
+	if (pos == cap.sel)
+		return 0;
+
+	psy = power_supply_get_by_name(CHARGER_PSY_NAME);
+	if (!psy)
+		return -ENODEV;
+	ret = max77705_typec_charger_vbus(d, max(mv, old_mv));
+	if (ret)
+		goto put;
+	d->pd_raised = true;
+	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+					&val);
+	if (ret)
+		goto put;
+	limit = val.intval;
+	if (limit > ma * 1000) {
+		val.intval = ma * 1000;
+		ret = power_supply_set_property(psy,
+				POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, &val);
+		if (ret)
+			goto put;
+	}
+	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+					&val);
+	if (ret)
+		goto put;
+	if (val.intval > ma * 1000) {
+		ret = -EIO;
+		goto put;
+	}
+
+	dev_info(d->dev,
+		 "pd: requesting PDO %d (%d mV), was %d (%d mV); input limit %d uA (was %d), VBUS %s\n",
+		 pos, mv, cap.sel, old_mv, val.intval, limit,
+		 max77705_vbadc_name(max77705_typec_vbadc(d)));
+	ret = max77705_typec_mbox(d, tx, sizeof(tx), rx, sizeof(rx));
+	if (ret) {
+		dev_err(d->dev, "pd: request not acknowledged: %d\n", ret);
+		goto put;
+	}
+	if (rx[1]) {
+		dev_warn(d->dev, "pd: request rejected by firmware: %02x\n", rx[1]);
+		ret = (rx[1] == 0xfe || rx[1] == 0xff) ? -EAGAIN : -EIO;
+		goto put;
+	}
+
+	for (i = 0; i < 10; i++) {
+		msleep(200);
+		ret = max77705_typec_read_status(d);
+		if (ret)
+			goto put;
+		if (d->ccstat != CC_SINK) {
+			ret = -ENODEV;
+			goto put;
+		}
+		ret = max77705_typec_read_srccap(d, &cap);
+		if (ret)
+			goto put;
+		if (cap.sel == pos && (d->pd1 & PD_PSRDY))
+			break;
+	}
+	/* let VBUS settle before sampling it */
+	msleep(300);
+	vbadc = max77705_typec_vbadc(d);
+	dev_info(d->dev, "pd: selected PDO %d, VBUS %s, input limit %d uA\n",
+		 cap.sel, max77705_vbadc_name(vbadc),
+		 max77705_typec_input_limit());
+	if (i == 10)
+		ret = -ETIMEDOUT;
+	else if (mv <= PD_MIN_MV)
+		ret = max77705_typec_charger_vbus(d, mv);
+put:
+	power_supply_put(psy);
+	return ret;
+}
+
+static ssize_t max77705_typec_pd_request_write(struct file *file,
+					       const char __user *buf,
+					       size_t count, loff_t *ppos)
+{
+	struct max77705_typec *d = file->private_data;
+	u8 pos;
+	int ret;
+
+	ret = kstrtou8_from_user(buf, count, 10, &pos);
+	if (ret)
+		return ret;
+	max77705_typec_pd_begin(d);
+	ret = max77705_typec_request_pdo(d, pos);
+	max77705_typec_pd_end(d);
+	return ret ? ret : count;
+}
+
+static const struct file_operations max77705_typec_pd_request_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = max77705_typec_pd_request_write,
 };
 
 static int max77705_typec_state_show(struct seq_file *s, void *unused)
@@ -711,6 +1077,9 @@ static int max77705_typec_probe(struct i2c_client *client)
 	d->dbg = debugfs_create_dir("max77705-typec", NULL);
 	debugfs_create_file("state", 0444, d->dbg, d, &max77705_typec_state_fops);
 	debugfs_create_file("retry", 0200, d->dbg, d, &max77705_typec_retry_fops);
+	debugfs_create_file("srccap", 0400, d->dbg, d, &max77705_typec_srccap_fops);
+	debugfs_create_file("pd_request", 0200, d->dbg, d,
+			    &max77705_typec_pd_request_fops);
 	dev_info(dev, "MAX77705 USB-C hw %02x fw %02x, irq %d, vbus %s, orient_sw %s\n",
 		 hw, fw, client->irq, d->vbus ? "regulator" : "none",
 		 d->orient_sw ? "yes" : "none");

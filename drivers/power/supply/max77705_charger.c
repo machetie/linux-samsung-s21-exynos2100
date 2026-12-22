@@ -9,6 +9,7 @@
 
 #include <linux/devm-helpers.h>
 #include <linux/i2c.h>
+#include <linux/cleanup.h>
 #include <linux/interrupt.h>
 #include <linux/mfd/max77693-common.h>
 #include <linux/mfd/max77705-private.h>
@@ -37,6 +38,7 @@ static enum power_supply_property max77705_charger_props[] = {
 	POWER_SUPPLY_PROP_CHARGE_TYPE,
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
+	POWER_SUPPLY_PROP_VOLTAGE_MAX,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
@@ -55,10 +57,15 @@ static irqreturn_t max77705_aicl_irq(int irq, void *irq_drv_data)
 	// irq is fiered at the end of current decrease sequence too
 	// early check AICL_I bit to guard against that excess irq call
 	while (!(irq_status & BIT(MAX77705_AICL_I))) {
+		guard(mutex)(&chg->input_lock);
+
 		err = regmap_field_read(chg->rfield[MAX77705_CHG_CHGIN_LIM], &regval);
 		if (err < 0)
 			return IRQ_HANDLED;
 
+		/* floor as the vendor driver's; 0 would wrap to the maximum */
+		if (regval <= MAX77705_CHGIN_LIM_AICL_MIN)
+			break;
 		regval--;
 
 		err = regmap_field_write(chg->rfield[MAX77705_CHG_CHGIN_LIM], regval);
@@ -148,6 +155,23 @@ static int max77705_set_integer(struct max77705_charger_data *chg, enum max77705
 	regval = clamp_val(val, clamp_min, clamp_max) / div;
 
 	return regmap_field_write(chg->rfield[fidx], regval);
+}
+
+/*
+ * CHGIN_LIM codes a current as (mA / 25) - 1. While a raised VBUS contract is
+ * in place, also keep the input power within what stock allows for PD.
+ */
+static int max77705_set_input_current(struct max77705_charger_data *chg, int val)
+{
+	unsigned int max_ua = MAX77705_CURRENT_CHGIN_MAX;
+
+	if (chg->vbus_max_uv > MAX77705_VBUS_DEFAULT_UV)
+		max_ua = MAX77705_PD_MAX_UW_PER_MV / (chg->vbus_max_uv / 1000) * 1000;
+
+	val = clamp_val(val, MAX77705_CURRENT_CHGIN_MIN, max_ua);
+
+	return regmap_field_write(chg->rfield[MAX77705_CHG_CHGIN_LIM],
+				  val / MAX77705_CURRENT_CHGIN_STEP - 1);
 }
 
 static int max77705_check_battery(struct max77705_charger_data *chg, int *val)
@@ -415,6 +439,9 @@ static int max77705_chg_get_property(struct power_supply *psy,
 		return max77705_get_charge_current(chg, &val->intval);
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
 		return max77705_get_float_voltage(chg, &val->intval);
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
+		val->intval = chg->vbus_max_uv;
+		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
 		val->intval = chg->bat_info->voltage_max_design_uv;
 		break;
@@ -446,12 +473,23 @@ static int max77705_set_property(struct power_supply *psy,
 					   val->intval);
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
-		err = max77705_set_integer(chg, MAX77705_CHG_CHGIN_LIM,
-					   MAX77705_CURRENT_CHGIN_MIN,
-					   MAX77705_CURRENT_CHGIN_MAX,
-					   MAX77705_CURRENT_CHGIN_STEP,
-					   val->intval);
+		mutex_lock(&chg->input_lock);
+		err = max77705_set_input_current(chg, val->intval);
+		mutex_unlock(&chg->input_lock);
 		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX: {
+		/* set by the USB-C driver only; not writable from sysfs */
+		int cur;
+
+		mutex_lock(&chg->input_lock);
+		chg->vbus_max_uv = val->intval;
+		err = max77705_get_input_current(chg, &cur);
+		/* lower an existing setting over the new ceiling, never raise */
+		if (!err && chg->vbus_max_uv > MAX77705_VBUS_DEFAULT_UV)
+			err = max77705_set_input_current(chg, cur);
+		mutex_unlock(&chg->input_lock);
+		break;
+	}
 	default:
 		err = -EINVAL;
 	}
@@ -689,6 +727,10 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 		return -ENOMEM;
 
 	chg->dev = dev;
+	chg->vbus_max_uv = MAX77705_VBUS_DEFAULT_UV;
+	ret = devm_mutex_init(dev, &chg->input_lock);
+	if (ret)
+		return ret;
 	i2c_set_clientdata(i2c, chg);
 
 	chip_desc = devm_kmemdup(dev, &max77705_charger_irq_chip,
