@@ -273,3 +273,11 @@ config ARM_PXA2xx_CPUFREQ
 	  This add the CPUFreq driver support for Intel PXA2xx SOCs.
 
 	  If in doubt, say N.
+
+config ARM_EXYNOS2100_ACPM_CPUFREQ
+	tristate "Samsung Exynos 2100 ACPM CPU frequency scaling"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on EXYNOS_ACPM_PROTOCOL
+	help
+	  CPU frequency scaling for the Exynos 2100, where the APM firmware
+	  sets cluster frequency and voltage on request.
