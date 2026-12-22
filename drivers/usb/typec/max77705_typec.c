@@ -244,7 +244,8 @@ static void max77705_typec_altmode_work(struct work_struct *work)
 	bool dp = false;
 	int n, i;
 
-	if (d->role != USB_ROLE_HOST || d->ccstat != CC_SINK)
+	if (d->role != USB_ROLE_HOST || d->ccstat != CC_SINK ||
+	    d->altmode_state == 7)
 		return;
 
 	if (!dp_altmode)
@@ -565,6 +566,34 @@ static irqreturn_t max77705_typec_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+/*
+ * Discovery is otherwise only started on the transition into data host + sink,
+ * so a partner attached since boot is never asked again. Writing anything here
+ * restarts it; dp_altmode still applies.
+ */
+static ssize_t max77705_typec_retry_write(struct file *file, const char __user *buf,
+					  size_t count, loff_t *ppos)
+{
+	struct max77705_typec *d = file->private_data;
+	ssize_t ret = count;
+
+	mutex_lock(&d->lock);
+	if (d->role != USB_ROLE_HOST || d->ccstat != CC_SINK)
+		ret = -ENODEV;
+	else if (d->altmode_state == 7)
+		ret = -EALREADY;
+	else
+		mod_delayed_work(system_wq, &d->altmode_work, 0);
+	mutex_unlock(&d->lock);
+	return ret;
+}
+
+static const struct file_operations max77705_typec_retry_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = max77705_typec_retry_write,
+};
+
 static int max77705_typec_state_show(struct seq_file *s, void *unused)
 {
 	struct max77705_typec *d = s->private;
@@ -681,6 +710,7 @@ static int max77705_typec_probe(struct i2c_client *client)
 
 	d->dbg = debugfs_create_dir("max77705-typec", NULL);
 	debugfs_create_file("state", 0444, d->dbg, d, &max77705_typec_state_fops);
+	debugfs_create_file("retry", 0200, d->dbg, d, &max77705_typec_retry_fops);
 	dev_info(dev, "MAX77705 USB-C hw %02x fw %02x, irq %d, vbus %s, orient_sw %s\n",
 		 hw, fw, client->irq, d->vbus ? "regulator" : "none",
 		 d->orient_sw ? "yes" : "none");
