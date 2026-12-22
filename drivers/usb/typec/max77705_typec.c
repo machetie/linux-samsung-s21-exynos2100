@@ -144,6 +144,13 @@ struct max77705_typec {
 	u8 altmode_state;	/* last step reached, for debugfs */
 	u32 dp_mode_vdo;
 	bool pd_raised;		/* charger holds a VBUS ceiling */
+	/*
+	 * Keep new fields here: the out-of-tree p3s_dp module reads this struct
+	 * through a copy of its beginning.
+	 */
+	bool altmode_armed;	/* discovery was started for this attach */
+	u8 altmode_tries;	/* automatic retries used up */
+	unsigned int altmode_gen;	/* bumped when the attach is over */
 };
 
 /* Structured VDM header, as the MAX77705 mailbox wants it (little endian). */
@@ -257,11 +264,59 @@ static int max77705_typec_vdm(struct max77705_typec *d, u32 hdr, const u32 *vdo,
  * the partner offers DisplayPort, enter it and select a pin assignment that
  * keeps USB 3 on two lanes (D), else four-lane DP (C). No DP signal is driven;
  * this only tells the dock which role its lanes have.
+ *
+ * The same is done as data host + power source (dp_altmode_source), which a
+ * replug can end in. Unanswered steps are retried a few times.
  */
 static int dp_altmode = 1;
 module_param(dp_altmode, int, 0644);
 MODULE_PARM_DESC(dp_altmode,
-		 "DisplayPort alt mode entry as sink + data host: 0 never, 1 only if no USB device showed up (default), 2 always");
+		 "DisplayPort alt mode entry as data host: 0 never, 1 only if no USB device showed up (default), 2 always");
+
+static bool dp_altmode_source = true;
+module_param(dp_altmode_source, bool, 0644);
+MODULE_PARM_DESC(dp_altmode_source,
+		 "Also run DisplayPort alt mode entry as power source (default on)");
+
+#define ALTMODE_RETRIES		3
+#define ALTMODE_RETRY_MS	1000
+
+/* Data host with a partner attached, whichever way power flows. */
+static bool max77705_typec_dp_host(const struct max77705_typec *d,
+				   enum usb_role role)
+{
+	return role == USB_ROLE_HOST &&
+	       (d->ccstat == CC_SINK ||
+		(d->ccstat == CC_SOURCE && dp_altmode_source));
+}
+
+/* Record progress, unless the attach this run belongs to is over. */
+static bool max77705_typec_altmode_step(struct max77705_typec *d,
+					unsigned int gen, u8 step)
+{
+	bool current_attach;
+
+	mutex_lock(&d->lock);
+	current_attach = gen == d->altmode_gen;
+	if (current_attach)
+		d->altmode_state = step;
+	mutex_unlock(&d->lock);
+	return current_attach;
+}
+
+static void max77705_typec_altmode_retry(struct max77705_typec *d,
+					 unsigned int gen)
+{
+	mutex_lock(&d->lock);
+	if (gen == d->altmode_gen && d->altmode_tries < ALTMODE_RETRIES) {
+		d->altmode_tries++;
+		dev_info(d->dev, "altmode: retry %u of %d\n",
+			 d->altmode_tries, ALTMODE_RETRIES);
+		schedule_delayed_work(&d->altmode_work,
+				      msecs_to_jiffies(ALTMODE_RETRY_MS));
+	}
+	mutex_unlock(&d->lock);
+}
 
 static int max77705_typec_usb_dev_seen(struct usb_device *udev, void *data)
 {
@@ -275,11 +330,15 @@ static void max77705_typec_altmode_work(struct work_struct *work)
 	struct max77705_typec *d = container_of(work, struct max77705_typec,
 						altmode_work.work);
 	u32 rx[6], cfg, pins;
-	bool dp = false;
-	int n, i;
+	bool dp = false, go;
+	unsigned int gen;
+	int n, i, try;
 
-	if (d->role != USB_ROLE_HOST || d->ccstat != CC_SINK ||
-	    d->altmode_state == 7)
+	mutex_lock(&d->lock);
+	gen = d->altmode_gen;
+	go = max77705_typec_dp_host(d, d->role) && d->altmode_state != 7;
+	mutex_unlock(&d->lock);
+	if (!go)
 		return;
 
 	if (!dp_altmode)
@@ -298,18 +357,20 @@ static void max77705_typec_altmode_work(struct work_struct *work)
 		}
 	}
 
-	d->altmode_state = 1;
+	if (!max77705_typec_altmode_step(d, gen, 1))
+		return;
 	n = max77705_typec_vdm(d, VDM_HDR(USB_SID_PD, 0, VDM_CMD_DISCOVER_IDENTITY),
 			       NULL, 0, rx, ARRAY_SIZE(rx));
 	if (n < 0) {
 		dev_info(d->dev, "altmode: no Discover Identity reply (%d)\n", n);
-		return;
+		goto retry;
 	}
 	if (n >= 3)
 		dev_info(d->dev, "altmode: partner %04x:%04x\n",
 			 rx[0] & 0xffff, rx[2] >> 16);
 
-	d->altmode_state = 2;
+	if (!max77705_typec_altmode_step(d, gen, 2))
+		return;
 	n = max77705_typec_vdm(d, VDM_HDR(USB_SID_PD, 0, VDM_CMD_DISCOVER_SVIDS),
 			       NULL, 0, rx, ARRAY_SIZE(rx));
 	for (i = 0; i < n; i++)
@@ -317,27 +378,34 @@ static void max77705_typec_altmode_work(struct work_struct *work)
 			dp = true;
 	if (!dp) {
 		dev_info(d->dev, "altmode: partner has no DisplayPort mode (%d)\n", n);
+		if (n < 0)
+			goto retry;
 		return;
 	}
 
-	d->altmode_state = 3;
+	if (!max77705_typec_altmode_step(d, gen, 3))
+		return;
 	n = max77705_typec_vdm(d, VDM_HDR(USB_SID_DP, 0, VDM_CMD_DISCOVER_MODES),
 			       NULL, 0, rx, ARRAY_SIZE(rx));
 	if (n < 1) {
 		dev_info(d->dev, "altmode: Discover Modes failed (%d)\n", n);
+		if (n < 0)
+			goto retry;
 		return;
 	}
 	d->dp_mode_vdo = rx[0];
 
-	d->altmode_state = 4;
+	if (!max77705_typec_altmode_step(d, gen, 4))
+		return;
 	n = max77705_typec_vdm(d, VDM_HDR(USB_SID_DP, 1, VDM_CMD_ENTER_MODE),
 			       NULL, 0, rx, ARRAY_SIZE(rx));
 	if (n < 0) {
 		dev_info(d->dev, "altmode: Enter Mode failed (%d)\n", n);
-		return;
+		goto retry;
 	}
 
-	d->altmode_state = 5;
+	if (!max77705_typec_altmode_step(d, gen, 5))
+		return;
 	cfg = 0x1;	/* DFP_D connected */
 	max77705_typec_vdm(d, VDM_HDR(USB_SID_DP, 1, VDM_CMD_DP_STATUS), &cfg, 1,
 			   rx, ARRAY_SIZE(rx));
@@ -350,16 +418,28 @@ static void max77705_typec_altmode_work(struct work_struct *work)
 	else
 		pins = 0;
 	if (pins) {
-		d->altmode_state = 6;
 		cfg = (pins << 8) | 0x06;	/* UFP_U as UFP_D, DP v1.3 signalling */
-		n = max77705_typec_vdm(d, VDM_HDR(USB_SID_DP, 1, VDM_CMD_DP_CONFIGURE),
-				       &cfg, 1, rx, ARRAY_SIZE(rx));
+		/* retried on its own: the mode is already entered */
+		for (try = 0; ; try++) {
+			if (!max77705_typec_altmode_step(d, gen, 6))
+				return;
+			n = max77705_typec_vdm(d, VDM_HDR(USB_SID_DP, 1,
+							  VDM_CMD_DP_CONFIGURE),
+					       &cfg, 1, rx, ARRAY_SIZE(rx));
+			if (n >= 0 || try == ALTMODE_RETRIES)
+				break;
+			msleep(ALTMODE_RETRY_MS);
+		}
 		if (n < 0)
 			dev_info(d->dev, "altmode: DP Configure failed (%d)\n", n);
 	}
-	d->altmode_state = 7;
+	if (!max77705_typec_altmode_step(d, gen, 7))
+		return;
 	dev_info(d->dev, "altmode: DisplayPort mode entered (modes %08x, pin %s)\n",
 		 d->dp_mode_vdo, pins == DP_PIN_D ? "D" : pins == DP_PIN_C ? "C" : "-");
+	return;
+retry:
+	max77705_typec_altmode_retry(d, gen);
 }
 
 static void max77705_typec_fw_init(struct max77705_typec *d)
@@ -526,12 +606,21 @@ static void max77705_typec_apply(struct max77705_typec *d)
 	if (!source)
 		max77705_typec_set_vbus(d, false);
 
-	if (role == USB_ROLE_HOST && d->ccstat == CC_SINK) {
-		if (!d->altmode_state) {
+	if (max77705_typec_dp_host(d, role)) {
+		if (!d->altmode_armed) {
+			d->altmode_armed = true;
+			d->altmode_tries = 0;
 			d->altmode_state = 1;
-			schedule_delayed_work(&d->altmode_work, msecs_to_jiffies(3000));
+			mod_delayed_work(system_wq, &d->altmode_work,
+					 msecs_to_jiffies(3000));
 		}
 	} else {
+		if (d->altmode_armed) {
+			d->altmode_armed = false;
+			d->altmode_gen++;
+			/* not _sync: the work takes d->lock, which we hold */
+			cancel_delayed_work(&d->altmode_work);
+		}
 		d->altmode_state = 0;
 	}
 
@@ -629,7 +718,7 @@ static irqreturn_t max77705_typec_irq(int irq, void *data)
 }
 
 /*
- * Discovery is otherwise only started on the transition into data host + sink,
+ * Discovery is otherwise only started on the transition into data host,
  * so a partner attached since boot is never asked again. Writing anything here
  * restarts it; dp_altmode still applies.
  */
@@ -640,12 +729,15 @@ static ssize_t max77705_typec_retry_write(struct file *file, const char __user *
 	ssize_t ret = count;
 
 	mutex_lock(&d->lock);
-	if (d->role != USB_ROLE_HOST || d->ccstat != CC_SINK)
+	if (!max77705_typec_dp_host(d, d->role)) {
 		ret = -ENODEV;
-	else if (d->altmode_state == 7)
+	} else if (d->altmode_state == 7) {
 		ret = -EALREADY;
-	else
+	} else {
+		d->altmode_armed = true;
+		d->altmode_tries = 0;
 		mod_delayed_work(system_wq, &d->altmode_work, 0);
+	}
 	mutex_unlock(&d->lock);
 	return ret;
 }
