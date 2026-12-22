@@ -1762,6 +1762,10 @@ static int exynos5_usbdrd_gs101_phy_exit(struct phy *phy)
 		ret = exynos850_usbdrd_phy_exit(phy);
 		if (ret)
 			return ret;
+	} else {
+		/* the PMA must not be touched once it is isolated (SError) */
+		scoped_guard(mutex, &phy_drd->phy_mutex)
+			phy_drd->pipe3_ready = false;
 	}
 
 	exynos5_usbdrd_phy_isol(inst, true);
