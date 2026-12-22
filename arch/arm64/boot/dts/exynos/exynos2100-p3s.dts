@@ -849,7 +849,7 @@
 
 		gpu-thermal {
 			polling-delay-passive = <250>;
-			polling-delay = <0>;
+			polling-delay = <1000>;
 			thermal-sensors = <&acpm_tmu 3>;
 
 			trips {
