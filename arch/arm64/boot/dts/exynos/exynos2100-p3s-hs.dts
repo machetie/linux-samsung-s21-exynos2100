@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * p3s with USB capped at high speed (USB2 PHY only, as v103): fallback for
+ * the SuperSpeed tree, so the USB rescue gadget does not depend on the PMA.
+ */
+
+#include "exynos2100-p3s.dts"
+
+&usb_dwc3 {
+	phys = <&usbdrd_phy 0>;
+	phy-names = "usb2-phy";
+	maximum-speed = "high-speed";
+};

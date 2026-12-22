@@ -4,6 +4,7 @@ subdir-y += google
 
 dtb-$(CONFIG_ARCH_EXYNOS) += \
 	exynos2100-p3s.dtb		\
+	exynos2100-p3s-hs.dtb		\
 	exynos2200-g0s.dtb		\
 	exynos5433-tm2.dtb		\
 	exynos5433-tm2e.dtb		\
