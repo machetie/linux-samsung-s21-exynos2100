@@ -801,10 +801,13 @@
 	};
 
 	thermal-zones {
-		/* CPU zones stay unmapped until Exynos2100 CPU OPPs/ACPM DVFS IDs are verified. */
+		/* CPU zones are polled; their cooling maps come from exynos2100.dtsi. */
+		/* gpu-thermal below owns sensor 3. */
+		/delete-node/ g3d-thermal;
+
 		big-thermal {
-			polling-delay-passive = <0>;
-			polling-delay = <0>;
+			polling-delay-passive = <50>;
+			polling-delay = <1000>;
 			thermal-sensors = <&acpm_tmu 0>;
 
 			trips {
@@ -817,8 +820,8 @@
 		};
 
 		mid-thermal {
-			polling-delay-passive = <0>;
-			polling-delay = <0>;
+			polling-delay-passive = <50>;
+			polling-delay = <1000>;
 			thermal-sensors = <&acpm_tmu 1>;
 
 			trips {
@@ -831,8 +834,8 @@
 		};
 
 		little-thermal {
-			polling-delay-passive = <0>;
-			polling-delay = <0>;
+			polling-delay-passive = <50>;
+			polling-delay = <1000>;
 			thermal-sensors = <&acpm_tmu 2>;
 
 			trips {
