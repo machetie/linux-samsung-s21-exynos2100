@@ -978,10 +978,22 @@ static int s6sy761_resume(struct device *dev)
 	int err;
 
 	err = s6sy761_power_on(sdata);
+	/*
+	 * If the rails stayed up (always-on supplies, or an aborted suspend),
+	 * the chip did not reboot and sends no boot-complete event. Accept it
+	 * if its application is running.
+	 */
+	if (err == -ENODEV &&
+	    i2c_smbus_read_byte_data(sdata->client, S6SY761_BOOT_STATUS) ==
+	    S6SY761_BS_APPLICATION)
+		err = i2c_smbus_write_word_data(sdata->client,
+						S6SY761_TOUCH_FUNCTION,
+						S6SY761_MASK_TOUCH);
+
+	/* balance the disable_irq() in suspend even on failure */
+	enable_irq(sdata->client->irq);
 	if (err)
 		return err;
-
-	enable_irq(sdata->client->irq);
 
 	guard(mutex)(&sdata->input->mutex);
 
