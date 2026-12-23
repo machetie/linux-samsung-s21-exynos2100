@@ -1,0 +1,19 @@
+[Unit]
+Description=p3s: persistent s5123ap CP RFS/SIPC/rmnet data daemon (#252, #253, #256)
+After=local-fs.target dbus.service NetworkManager.service
+Wants=local-fs.target dbus.service
+Conflicts=p3s-rfs-serve.service ModemManager.service
+ConditionPathExists=/sys/devices/platform/soc@0/14020000.modem/cp_power
+ConditionPathExists=/usr/local/sbin/p3s-modemd
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/p3s-modem
+ExecStart=/usr/local/sbin/p3s-modemd
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target
+Alias=dbus-org.freedesktop.ModemManager1.service
