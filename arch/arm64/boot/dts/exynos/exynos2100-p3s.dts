@@ -991,7 +991,7 @@
 	pinctrl-names = "default";
 	pinctrl-0 = <&tray_detect>;
 	tray-detect-gpios = <&gpa1 5 GPIO_ACTIVE_HIGH>;
-	status = "okay";
+	status = "disabled";
 };
 
 &pinctrl_peric0 {
