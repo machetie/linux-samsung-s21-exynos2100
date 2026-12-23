@@ -405,6 +405,15 @@
 	};
 };
 
+/* Haptics bus: the stock p3s device tree has a CS40L25A at 0x40 here */
+&usi_0 {
+	status = "okay";
+};
+
+&hsi2c_0 {
+	status = "okay";
+};
+
 &usi_1 {
 	status = "okay";
 };
