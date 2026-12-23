@@ -299,7 +299,7 @@ run_host_validation_tests() {
 	tmp_host=$(mktemp -d "${TMPDIR:-/tmp}/p3s-cpboot-host.XXXXXX")
 	trap 'rm -rf -- "${tmp_host}"' EXIT
 
-	mkdir -p "${tmp_host}/inc/linux/gpio" "${tmp_host}/inc/linux/mfd" "${tmp_host}/inc/linux/pinctrl"
+	mkdir -p "${tmp_host}/inc/linux/gpio" "${tmp_host}/inc/linux/mfd" "${tmp_host}/inc/linux/pinctrl" "${tmp_host}/inc/linux/regulator"
 
 	cat > "${tmp_host}/inc/linux/host_shims.h" <<'HEOF'
 #ifndef _CPBOOT_HOST_SHIMS_H
@@ -509,6 +509,11 @@ struct dev_attr_wrap { struct attribute attr; };
 #define devm_platform_ioremap_resource_byname(p, n) NULL
 #define devm_request_threaded_irq(d, i, h, t, f, n, c) 0
 #define devm_gpiod_get_optional(d, n, f) NULL
+struct regulator;
+#define devm_regulator_get(d, n) NULL
+#define dev_err_probe(d, e, ...) (dev_err(d, __VA_ARGS__), (e))
+#define regulator_enable(r) 0
+#define regulator_disable(r) 0
 #define gpiod_get_value_cansleep(g) 0
 #define enable_irq(i) ((void)(i), mock_enable_irq_calls++)
 #define disable_irq(i) ((void)(i), mock_disable_irq_calls++)
@@ -670,7 +675,7 @@ HEOF
 		gpio/consumer.h if_arp.h interrupt.h io.h jiffies.h list.h \
 		mfd/syscon.h miscdevice.h mod_devicetable.h module.h mutex.h \
 		netdevice.h of.h of_address.h of_irq.h of_reserved_mem.h \
-		overflow.h pinctrl/consumer.h platform_device.h poll.h \
+		overflow.h pinctrl/consumer.h platform_device.h poll.h regulator/consumer.h \
 		regmap.h sizes.h skbuff.h slab.h spinlock.h timekeeping.h \
 		uaccess.h wait.h workqueue.h; do
 		printf '#include "linux/host_shims.h"\n' > "${tmp_host}/inc/linux/${hdr}"
