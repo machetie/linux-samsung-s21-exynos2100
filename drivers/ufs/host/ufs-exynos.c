@@ -262,6 +262,16 @@ static int gs101_ufs_drv_init(struct exynos_ufs *ufs)
  */
 static int exynos2100_ufs_drv_init(struct exynos_ufs *ufs)
 {
+	struct ufs_hba *hba = ufs->hba;
+
+	/*
+	 * gs101_ufs_suspend() holds the device in reset, so it cannot leave
+	 * hibern8 again. Power the device down and turn the link off, and do
+	 * a full link startup on resume.
+	 */
+	hba->rpm_lvl = UFS_PM_LVL_5;
+	hba->spm_lvl = UFS_PM_LVL_5;
+
 	return gs101_ufs_drv_init_common(ufs, false);
 }
 
