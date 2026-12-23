@@ -811,6 +811,13 @@ static void s2mps2x_shutdown(struct platform_device *pdev)
 		 system_state, ctx ? ctx->var->has_power_off : -1,
 		 ctx ? ctx->pmic_rev : 0, ctx ? ctx->var->wtsr_mask : 0);
 
+	/*
+	 * Let a running PMIC IRQ thread finish its ACPM transfers before the
+	 * other CPUs are stopped and power-off talks to ACPM.
+	 */
+	if (ctx && ctx->irq > 0)
+		disable_irq(ctx->irq);
+
 	if (!ctx || system_state != SYSTEM_POWER_OFF)
 		return;
 
@@ -916,9 +923,17 @@ static int s2mps2x_probe(struct platform_device *pdev)
 	ret = s2mps2x_init_poweroff(pdev, ctx);
 	if (ret)
 		return ret;
+	/*
+	 * Not fatal (except for deferral): failing the probe would also remove
+	 * the power-off handlers registered above.
+	 */
 	ret = s2mps2x_init_irq(pdev, ctx);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to initialize PMIC IRQ\n");
+	if (ret == -EPROBE_DEFER)
+		return ret;
+	if (ret) {
+		dev_err(dev, "failed to initialize PMIC IRQ: %d\n", ret);
+		ctx->irq = 0;
+	}
 
 	return devm_of_platform_populate(dev);
 }
