@@ -839,8 +839,8 @@
 		/delete-node/ cp-thermal;
 
 		big-thermal {
-			polling-delay-passive = <50>;
-			polling-delay = <1000>;
+			polling-delay-passive = <250>;
+			polling-delay = <2000>;
 			thermal-sensors = <&acpm_tmu 0>;
 
 			trips {
@@ -853,8 +853,8 @@
 		};
 
 		mid-thermal {
-			polling-delay-passive = <50>;
-			polling-delay = <1000>;
+			polling-delay-passive = <250>;
+			polling-delay = <2000>;
 			thermal-sensors = <&acpm_tmu 1>;
 
 			trips {
@@ -867,8 +867,8 @@
 		};
 
 		little-thermal {
-			polling-delay-passive = <50>;
-			polling-delay = <1000>;
+			polling-delay-passive = <250>;
+			polling-delay = <2000>;
 			thermal-sensors = <&acpm_tmu 2>;
 
 			trips {
@@ -882,18 +882,24 @@
 
 		gpu-thermal {
 			polling-delay-passive = <250>;
-			polling-delay = <1000>;
+			polling-delay = <2000>;
 			thermal-sensors = <&acpm_tmu 3>;
 
 			trips {
 				gpu_passive_0: gpu-passive-0 {
-					temperature = <85000>;
+					temperature = <70000>;
 					hysteresis = <5000>;
 					type = "passive";
 				};
 
 				gpu_passive_1: gpu-passive-1 {
-					temperature = <95000>;
+					temperature = <80000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				gpu_passive_2: gpu-passive-2 {
+					temperature = <90000>;
 					hysteresis = <5000>;
 					type = "passive";
 				};
@@ -908,11 +914,16 @@
 			cooling-maps {
 				map0 {
 					trip = <&gpu_passive_0>;
-					cooling-device = <&gpu 0 2>;
+					cooling-device = <&gpu 0 1>;
 				};
 
 				map1 {
 					trip = <&gpu_passive_1>;
+					cooling-device = <&gpu 1 2>;
+				};
+
+				map2 {
+					trip = <&gpu_passive_2>;
 					cooling-device = <&gpu 2 THERMAL_NO_LIMIT>;
 				};
 			};
