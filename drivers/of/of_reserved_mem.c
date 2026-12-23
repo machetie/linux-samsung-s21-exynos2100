@@ -251,6 +251,22 @@ static void __init __rmem_check_for_overlap(void)
 	}
 }
 
+/*
+ * Dynamically placed regions are recorded by the early scan, with names that
+ * point into the blob it parsed. With a built-in DTB that blob lives in init
+ * memory and is copied before the late scan, so repoint the names at the blob
+ * that stays.
+ */
+static void __init fdt_update_reserved_mem_name(const char *uname)
+{
+	int i;
+
+	for (i = 0; i < reserved_mem_count; i++)
+		if (reserved_mem[i].name &&
+		    !strcmp(reserved_mem[i].name, uname))
+			reserved_mem[i].name = uname;
+}
+
 /**
  * fdt_scan_reserved_mem_late() - Scan FDT and initialize remaining reserved
  * memory regions.
@@ -295,8 +311,11 @@ void __init fdt_scan_reserved_mem_late(void)
 			continue;
 
 		prop = of_flat_dt_get_addr_size_prop(child, "reg", &len);
-		if (!prop || !len)
+		if (!prop || !len) {
+			fdt_update_reserved_mem_name(fdt_get_name(fdt, child,
+								  NULL));
 			continue;
+		}
 
 		ret = fdt_validate_reserved_mem_node(child, NULL);
 		if (ret && ret != -ENODEV)
