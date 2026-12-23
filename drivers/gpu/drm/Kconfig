@@ -266,6 +266,14 @@ config DRM_GEM_DMA_HELPER
 	help
 	  Choose this if you need the GEM DMA helper functions
 
+config P3S_KMS_HELPERS
+	bool "p3s display module helpers"
+	depends on DRM
+	select DRM_GEM_DMA_HELPER
+	help
+	  Build the GEM DMA helpers for the out-of-tree p3s display module,
+	  which cannot select them itself.
+
 config DRM_GEM_SHMEM_HELPER
 	tristate
 	depends on DRM && MMU

@@ -1097,3 +1097,26 @@
 		samsung,pin-pud = <0>;
 	};
 };
+
+/* DECON0 for the panel KMS pipe. simple-framebuffer stays; nothing binds yet. */
+&soc {
+	display@19f00000 {
+		compatible = "samsung,exynos2100-p3s-display";
+		reg = <0x19f00000 0x1000>, <0x19f10000 0x10000>,
+		      <0x19f30000 0x10000>, <0x19cb1000 0x1000>;
+		reg-names = "main", "win", "wincon", "dma";
+		interrupts = <GIC_SPI 250 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 249 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "frame-start", "frame-done";
+		clocks = <&cmu_dpub CLK_GOUT_DPUB_ACLK_DECON>,
+			 <&cmu_dpub CLK_GOUT_DPUB_AD_APB_DECON_MAIN_PCLKM>,
+			 <&cmu_dpuf0 CLK_GOUT_DPUF0_ACLK_DMA>,
+			 <&cmu_dpuf0 CLK_GOUT_DPUF0_ACLK_DPP>,
+			 <&cmu_dpuf0 CLK_GOUT_DPUF0_ACLK_C2SERV>,
+			 <&cmu_dpuf0 CLK_GOUT_DPUF0_AD_APB_DMA_PCLKM>;
+		clock-names = "aclk-decon", "pclk-decon", "aclk-dma",
+			      "aclk-dpp", "aclk-c2serv", "pclk-dma";
+		power-domains = <&pd_dpub>, <&pd_dpuf0>, <&pd_dpuf1>;
+		power-domain-names = "dpub", "dpuf0", "dpuf1";
+	};
+};
