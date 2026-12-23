@@ -432,18 +432,6 @@
 		samsung,pin-drv = <0>;
 	};
 
-	nfc_irq: nfc-irq-pins {
-		samsung,pins = "gpa1-2";
-		samsung,pin-function = <0xf>;
-		samsung,pin-pud = <0>;
-	};
-
-	nfc_clk_req: nfc-clk-req-pins {
-		samsung,pins = "gpa4-1";
-		samsung,pin-function = <2>;
-		samsung,pin-pud = <1>;
-	};
-
 	tray_detect: tray-detect-pins {
 		samsung,pins = "gpa1-5";
 		samsung,pin-function = <0xf>;
@@ -577,23 +565,6 @@
 		reg = <0x29>;
 		vdd-supply = <&vdd_ldo27>;
 		vddio-supply = <&vdd_ldo26>;
-	};
-
-	/*
-	 * NFC controller (stock: "pn547" binding). Its pad supply is LDO26,
-	 * which nxp-nci cannot claim; the light sensor keeps it on. The stock
-	 * reference clock (PMU CLKOUT1) has no provider here yet. Stock sets
-	 * gpa4-1 (clock request) to function 2, so keep that pin state.
-	 */
-	nfc@2b {
-		compatible = "nxp,nxp-nci-i2c";
-		reg = <0x2b>;
-		interrupt-parent = <&gpa1>;
-		interrupts = <2 IRQ_TYPE_LEVEL_HIGH>;
-		enable-gpios = <&gpg0 1 GPIO_ACTIVE_HIGH>;
-		firmware-gpios = <&gpp13 1 GPIO_ACTIVE_HIGH>;
-		pinctrl-names = "default";
-		pinctrl-0 = <&nfc_irq &nfc_en &nfc_firm &nfc_clk_req>;
 	};
 };
 
@@ -1024,19 +995,6 @@
 };
 
 &pinctrl_peric0 {
-	nfc_en: nfc-en-pins {
-		samsung,pins = "gpg0-1";
-		samsung,pin-function = <1>;
-		samsung,pin-pud = <0>;
-		samsung,pin-drv = <0>;
-	};
-
-	nfc_firm: nfc-firm-pins {
-		samsung,pins = "gpp13-1";
-		samsung,pin-function = <1>;
-		samsung,pin-pud = <0>;
-	};
-
 	motor_rst: motor-rst-pins {
 		samsung,pins = "gpg0-0";
 		samsung,pin-function = <1>;
