@@ -1470,6 +1470,13 @@
 			compatible = "samsung,exynos2100-pd";
 			reg = <0x15862480 0x20>;
 			#power-domain-cells = <0>;
+			/*
+			 * The save and power-down sequence for HSI0 is not
+			 * implemented: switching it off in suspend_noirq times
+			 * out and the next access to CMU_HSI0 or DWC3 stalls
+			 * the CPU.
+			 */
+			samsung,always-on;
 		};
 
 		cmu_hsi0: clock-controller@10a00000 {
