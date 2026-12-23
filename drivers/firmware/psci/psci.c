@@ -594,6 +594,15 @@ static void __init psci_init_system_suspend(void)
 	if (!IS_ENABLED(CONFIG_SUSPEND))
 		return;
 
+	/*
+	 * The Exynos 2100 firmware advertises SYSTEM_SUSPEND, but the PMU sleep
+	 * sequence, wake masks and register save/restore it relies on are not
+	 * implemented. Offer suspend-to-idle only.
+	 * TODO: drop this once deep sleep is supported.
+	 */
+	if (of_machine_is_compatible("samsung,exynos2100"))
+		return;
+
 	ret = psci_features(PSCI_FN_NATIVE(1_0, SYSTEM_SUSPEND));
 
 	if (ret != PSCI_RET_NOT_SUPPORTED)
