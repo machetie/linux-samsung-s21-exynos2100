@@ -75,6 +75,16 @@ config DEVFREQ_GOV_PASSIVE
 
 comment "DEVFREQ Drivers"
 
+config ARM_EXYNOS2100_ACPM_MIF_DEVFREQ
+	tristate "Samsung Exynos 2100 ACPM memory frequency scaling (experimental)"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on EXYNOS_ACPM_PROTOCOL
+	select DEVFREQ_GOV_SIMPLE_ONDEMAND
+	help
+	  Lowers the Exynos 2100 memory interface clock by asking the ACPM
+	  firmware. Disabled until its "enable" parameter is set. A wrong
+	  level can hang the machine.
+
 config ARM_EXYNOS_BUS_DEVFREQ
 	tristate "ARM Exynos Generic Memory Bus DEVFREQ Driver"
 	depends on ARCH_EXYNOS || COMPILE_TEST
