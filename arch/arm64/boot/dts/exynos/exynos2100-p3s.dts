@@ -420,6 +420,28 @@
 	};
 };
 
+/* Haptics: CS40L25A on USI00, settings from the stock p3s device tree */
+&usi_0 {
+	status = "okay";
+};
+
+&hsi2c_0 {
+	status = "okay";
+
+	haptics@40 {
+		compatible = "cirrus,cs40l25a";
+		reg = <0x40>;
+		interrupt-parent = <&gpm18>;
+		interrupts = <0 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&gpg0 0 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&motor_int &motor_rst>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <4>;
+		cirrus,boost-peak-milliamp = <3100>;
+	};
+};
+
 &usi_1 {
 	status = "okay";
 };
@@ -942,4 +964,21 @@
 	pinctrl-0 = <&tray_detect>;
 	tray-detect-gpios = <&gpa1 5 GPIO_ACTIVE_HIGH>;
 	status = "okay";
+};
+
+&pinctrl_peric0 {
+	motor_rst: motor-rst-pins {
+		samsung,pins = "gpg0-0";
+		samsung,pin-function = <1>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <0>;
+	};
+};
+
+&pinctrl_cmgp {
+	motor_int: motor-int-pins {
+		samsung,pins = "gpm18-0";
+		samsung,pin-function = <0xf>;
+		samsung,pin-pud = <0>;
+	};
 };
