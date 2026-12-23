@@ -1120,3 +1120,41 @@
 		power-domain-names = "dpub", "dpuf0", "dpuf1";
 	};
 };
+
+/ {
+	/*
+	 * PDMA0's gate is in CMU_BUS1, which has no driver here: assumed left
+	 * on (or gated by hardware) by the boot firmware.
+	 */
+	clk_pdma_apb: clock-pdma-apb {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <26000000>;
+		clock-output-names = "pdma-apb";
+	};
+};
+
+/*
+ * DisplayPort audio (p3s_dpaudio.ko). Not a simple-bus on purpose: PDMA0 gets
+ * no device, and is not touched, until the module populates this node. Request
+ * 28 is the DP SST1 audio FIFO (vendor exynos2100-audio.dtsi, dp_dma0).
+ */
+&soc {
+	dp-audio@1a510000 {
+		compatible = "p3s,dp-audio";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0x1a510000 0x1a510000 0x1000>;
+		dmas = <&pdma0 28>;
+		dma-names = "tx";
+
+		pdma0: dma-controller@1a510000 {
+			compatible = "arm,pl330", "arm,primecell";
+			reg = <0x1a510000 0x1000>;
+			interrupts = <GIC_SPI 38 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clk_pdma_apb>;
+			clock-names = "apb_pclk";
+			#dma-cells = <1>;
+		};
+	};
+};
