@@ -116,19 +116,6 @@
 		pinctrl-0 = <&cfg_wlanen>;
 	};
 
-	/*
-	 * S2MPS23 BUCK1 (vdd_g3d) is regulator-always-on in stock p3s DT and left
-	 * enabled at bootloader/OTP voltage until buck control is modeled.
-	 */
-	vdd_g3d: regulator-vdd-g3d {
-		compatible = "regulator-fixed";
-		regulator-name = "vdd_g3d";
-		regulator-min-microvolt = <800000>;
-		regulator-max-microvolt = <800000>;
-		regulator-boot-on;
-		regulator-always-on;
-	};
-
 	/* #65 Schritt 4 (v74): speaker amp VP supply (4.2 V) with reset-gpios owned by cs35l40 */
 	vbat: regulator-vbat {
 		compatible = "regulator-fixed";
@@ -714,7 +701,10 @@
  * driver binds at stage 0 (inert) until post-SSH opt-in via sysfs/p3s-gpu-init.
  */
 &gpu {
-	mali-supply = <&vdd_g3d>;
+	/*
+	 * No mali-supply: S2MPS23 BUCK1 (vdd_g3d, always-on in stock) is set by
+	 * the ACPM firmware together with the GPU clock.
+	 */
 	status = "okay";
 };
 

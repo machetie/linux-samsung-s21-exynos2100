@@ -204,31 +204,59 @@
 	};
 
 	/*
-	 * G3D shader OPPs at the fixed boot rail (800 mV): 130 MHz from PLL_G3D
-	 * and glitch-free integer dividers of SHARED4_PLL (663 MHz) via
-	 * dout_cmu_g3d_switch (/6, /7, /8).
+	 * G3D shader OPPs. The ACPM firmware sets PLL_G3D and the GPU rail for
+	 * each, so there is no opp-microvolt. The disabled levels are from the
+	 * vendor table and have not been tried.
 	 */
 	gpu_opp_table: opp-table-gpu {
 		compatible = "operating-points-v2";
 
-		opp-82875000 {
-			opp-hz = /bits/ 64 <82875000>;
-			opp-microvolt = <800000>;
-		};
-
-		opp-94714286 {
-			opp-hz = /bits/ 64 <94714286>;
-			opp-microvolt = <800000>;
-		};
-
-		opp-110500000 {
-			opp-hz = /bits/ 64 <110500000>;
-			opp-microvolt = <800000>;
-		};
-
 		opp-130000000 {
 			opp-hz = /bits/ 64 <130000000>;
-			opp-microvolt = <800000>;
+		};
+
+		opp-221000000 {
+			opp-hz = /bits/ 64 <221000000>;
+		};
+
+		opp-312000000 {
+			opp-hz = /bits/ 64 <312000000>;
+		};
+
+		opp-403000000 {
+			opp-hz = /bits/ 64 <403000000>;
+			/* untested level */
+			status = "disabled";
+		};
+
+		opp-494000000 {
+			opp-hz = /bits/ 64 <494000000>;
+			/* untested level */
+			status = "disabled";
+		};
+
+		opp-585000000 {
+			opp-hz = /bits/ 64 <585000000>;
+			/* untested level */
+			status = "disabled";
+		};
+
+		opp-676000000 {
+			opp-hz = /bits/ 64 <676000000>;
+			/* untested level */
+			status = "disabled";
+		};
+
+		opp-767000000 {
+			opp-hz = /bits/ 64 <767000000>;
+			/* untested level */
+			status = "disabled";
+		};
+
+		opp-858000000 {
+			opp-hz = /bits/ 64 <858000000>;
+			/* untested level */
+			status = "disabled";
 		};
 	};
 
@@ -237,6 +265,11 @@
 			compatible = "samsung,exynos2100-acpm-ipc";
 			mboxes = <&ap2apm_mailbox>;
 			shmem = <&apm_sram>;
+			/* for the GPU clock: its rate readback and a gate to hold */
+			clocks = <&cmu_top CLK_FOUT_G3D_PLL>,
+				 <&cmu_top CLK_GOUT_CMU_G3D_SWITCH>;
+			clock-names = "g3d_pll", "g3d_switch";
+			#clock-cells = <1>;
 
 			main_pmic: pmic-main {
 				compatible = "samsung,s2mps23-acpm-regulator";
@@ -1543,7 +1576,11 @@
 				     <GIC_SPI 340 IRQ_TYPE_LEVEL_HIGH>,
 				     <GIC_SPI 338 IRQ_TYPE_LEVEL_HIGH>;
 			interrupt-names = "job", "mmu", "gpu";
-			clocks = <&cmu_g3d CLK_GOUT_G3D_GPU_CLK_STACKS>,
+			/*
+			 * "gpu" is the firmware-set shader clock, whose parent is
+			 * CLK_GOUT_G3D_GPU_CLK_STACKS.
+			 */
+			clocks = <&acpm_ipc CLK_ACPM_G3D_SHADER>,
 				 <&cmu_g3d CLK_GOUT_G3D_GPU_CLK>,
 				 <&cmu_g3d CLK_GOUT_G3D_GPU_CLK_COREGROUP>;
 			clock-names = "gpu", "bus", "bus_ace";
