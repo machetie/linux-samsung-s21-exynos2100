@@ -283,7 +283,7 @@
 		linux,cma {
 			compatible = "shared-dma-pool";
 			reusable;
-			size = <0x4000000>;
+			size = <0xc000000>;
 			alignment = <0x00 0x400000>;	/* #address-cells wide */
 			alloc-ranges = <0x00 0xa0000000 0x10000000>;
 			linux,cma-default;
