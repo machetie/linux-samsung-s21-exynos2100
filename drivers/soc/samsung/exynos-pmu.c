@@ -21,6 +21,7 @@
 #include <linux/delay.h>
 #include <linux/reboot.h>
 #include <linux/regmap.h>
+#include <linux/suspend.h>
 
 #include <linux/soc/samsung/exynos-regs-pmu.h>
 #include <linux/soc/samsung/exynos-pmu.h>
@@ -572,6 +573,36 @@ static struct notifier_block exynos2100_c2_reboot_nb = {
 	.priority = INT_MAX,
 };
 
+/*
+ * System sleep and CPU offline are not handled with the handshake armed.
+ * Suspend-to-idle may work, as it only uses the idle states, but it can power
+ * down all cores at once and is untested: opt in to try it.
+ */
+static bool exynos2100_c2_s2idle;
+module_param(exynos2100_c2_s2idle, bool, 0644);
+MODULE_PARM_DESC(exynos2100_c2_s2idle,
+		 "Allow suspend-to-idle with the handshake armed (untested)");
+
+static int exynos2100_c2_sleep_notify(struct notifier_block *nb,
+				      unsigned long event, void *v)
+{
+	if (event != PM_SUSPEND_PREPARE || exynos2100_c2_s2idle)
+		return NOTIFY_DONE;
+
+	pr_warn("exynos-pmu: suspend refused, idle handshake is armed\n");
+	return NOTIFY_BAD;
+}
+
+static struct notifier_block exynos2100_c2_sleep_nb = {
+	.notifier_call = exynos2100_c2_sleep_notify,
+};
+
+/* CPU_OFF with the firmware armed is untested and has no handshake */
+static int exynos2100_c2_cpu_offline(unsigned int cpu)
+{
+	return READ_ONCE(exynos2100_c2_inreboot) ? 0 : -EBUSY;
+}
+
 static void exynos2100_c2_kick(void *unused)
 {
 }
@@ -584,6 +615,7 @@ static int exynos2100_c2_arm(void)
 	unsigned long flags;
 	unsigned int cpu;
 	int ret = -ENOMEM;
+	int hp_state;
 
 	if (!np)
 		return -ENODEV;
@@ -600,9 +632,20 @@ static int exynos2100_c2_arm(void)
 		exynos2100_c2_exit(cpu);
 	raw_spin_unlock_irqrestore(&exynos2100_c2_lock, flags);
 
+	ret = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
+					"soc/exynos2100-c2:online",
+					NULL, exynos2100_c2_cpu_offline);
+	if (ret < 0)
+		goto unmap;
+	hp_state = ret;
+
+	ret = register_pm_notifier(&exynos2100_c2_sleep_nb);
+	if (ret)
+		goto remove_cpuhp;
+
 	ret = cpu_pm_register_notifier(&exynos2100_c2_pm_nb);
 	if (ret)
-		goto unmap;
+		goto unregister_pm;
 	register_reboot_notifier(&exynos2100_c2_reboot_nb);
 
 	/*
@@ -618,6 +661,10 @@ static int exynos2100_c2_arm(void)
 	pr_info("exynos-pmu: exynos2100 CPU idle handshake armed\n");
 	return 0;
 
+unregister_pm:
+	unregister_pm_notifier(&exynos2100_c2_sleep_nb);
+remove_cpuhp:
+	cpuhp_remove_state_nocalls(hp_state);
 unmap:
 	if (nscode)
 		iounmap(nscode);
