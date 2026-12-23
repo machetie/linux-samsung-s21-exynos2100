@@ -285,7 +285,7 @@
 			no-map;
 		};
 
-		ect_binary@90000000 {
+		ect_mem: ect_binary@90000000 {
 			reg = <0x00 0x90000000 0x3a000>;
 			no-map;
 		};
@@ -347,7 +347,7 @@
 		};
 
 		/* High-DRAM static firmware / modem / audio / EL2 carveouts */
-		cp_rmem@880000000 {
+		cp_rmem: cp_rmem@880000000 {
 			reg = <0x08 0x80000000 0xd800000>;
 			no-map;
 		};
@@ -357,7 +357,7 @@
 			no-map;
 		};
 
-		cp_rmem1@890000000 {
+		cp_rmem1: cp_rmem1@890000000 {
 			reg = <0x08 0x90000000 0xa000000>;
 			no-map;
 		};
@@ -411,6 +411,12 @@
 		samsung,pin-function = <0xf>;
 		samsung,pin-pud = <0>;
 		samsung,pin-drv = <0>;
+	};
+
+	tray_detect: tray-detect-pins {
+		samsung,pins = "gpa1-5";
+		samsung,pin-function = <0xf>;
+		samsung,pin-pud = <0>;
 	};
 };
 
@@ -791,6 +797,12 @@
 
 &sub_pmic {
 	regulators {
+		/* Stock p3s r22 keeps vdd_lldo1s (BUCK7S, 1.1 V) always-on; s5123ap RF needs it. */
+		vdd_lldo1s: buck7s {
+			regulator-name = "vdd_lldo1s";
+			regulator-always-on;
+		};
+
 		usb_ldo6s: ldo6s {
 			regulator-name = "vdd33_usb";
 		};
@@ -904,4 +916,16 @@
 			};
 		};
 	};
+};
+
+&cp_mailbox {
+	status = "okay";
+};
+
+&cpboot {
+	memory-region = <&cp_rmem>, <&cp_rmem1>, <&ect_mem>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&tray_detect>;
+	tray-detect-gpios = <&gpa1 5 GPIO_ACTIVE_HIGH>;
+	status = "okay";
 };
