@@ -33,6 +33,7 @@
 #include <linux/overflow.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
+#include <linux/regulator/consumer.h>
 #include <linux/poll.h>
 #include <linux/regmap.h>
 #include <linux/sizes.h>
@@ -382,6 +383,8 @@ struct exynos_cpboot {
 	void __iomem *mbox_base;
 	struct regmap *pmu;
 	struct gpio_desc *tray_detect;
+	struct regulator *vddrf;
+	bool vddrf_on;
 
 	int mbox_irq;
 	int reset_req_irq;
@@ -2721,6 +2724,24 @@ static ssize_t cp_smc_auth_store(struct device *dev,
 }
 static DEVICE_ATTR_WO(cp_smc_auth);
 
+/* RF rail: on only while the CP is in use. Caller holds cp->lock. */
+static int cpboot_vddrf_set(struct exynos_cpboot *cp, bool on)
+{
+	int ret;
+
+	if (cp->vddrf_on == on)
+		return 0;
+
+	ret = on ? regulator_enable(cp->vddrf) : regulator_disable(cp->vddrf);
+	if (ret)
+		dev_err(cp->dev, "vddrf %s failed: %d\n",
+			on ? "enable" : "disable", ret);
+	else
+		cp->vddrf_on = on;
+
+	return ret;
+}
+
 static ssize_t cp_power_show(struct device *dev, struct device_attribute *attr,
 			     char *buf)
 {
@@ -2748,11 +2769,19 @@ static ssize_t cp_power_store(struct device *dev, struct device_attribute *attr,
 		cpboot_sbd_disable(cp);
 
 	mutex_lock(&cp->lock);
+	if (cmd >= 1 && cmd <= 3) {
+		ret = cpboot_vddrf_set(cp, true);
+		if (ret)
+			goto out_unlock;
+	}
 	if (cmd == 0) {
 		cpboot_disable_irqs(cp);
 		if (cpboot_pmu_is_powered(cp))
 			writel(0, cp->ap2cp_cfg);
 		ret = cpboot_pmu_cp_reset_assert(cp);
+		/* Keep the rail if the CP did not confirm reset. */
+		if (!ret)
+			ret = cpboot_vddrf_set(cp, false);
 		cp->power_state = 0;
 		cp->init_start_seen = false;
 		cp->phone_start_seen = false;
@@ -3134,6 +3163,11 @@ static int exynos_cpboot_probe(struct platform_device *pdev)
 	if (IS_ERR(cp->tray_detect))
 		return PTR_ERR(cp->tray_detect);
 
+	cp->vddrf = devm_regulator_get(dev, "vddrf");
+	if (IS_ERR(cp->vddrf))
+		return dev_err_probe(dev, PTR_ERR(cp->vddrf),
+				     "failed to get vddrf\n");
+
 	ret = cpboot_request_noautoen_irq(cp, cp->mbox_irq, NULL,
 					  cpboot_mbox_irq_thread,
 					  "cp_mbox_irq_0");
@@ -3169,6 +3203,7 @@ static void exynos_cpboot_remove(struct platform_device *pdev)
 	cpboot_sbd_disable(cp);
 	mutex_lock(&cp->lock);
 	cpboot_disable_irqs(cp);
+	cpboot_vddrf_set(cp, false);
 	mutex_unlock(&cp->lock);
 
 	for (i = 0; i < CPBOOT_NUM_RMEM; i++)

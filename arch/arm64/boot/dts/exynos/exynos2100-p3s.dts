@@ -797,10 +797,12 @@
 
 &sub_pmic {
 	regulators {
-		/* Stock p3s r22 keeps vdd_lldo1s (BUCK7S, 1.1 V) always-on; s5123ap RF needs it. */
+		/*
+		 * s5123ap RF rail (BUCK7S, 1.1 V). Stock keeps it always-on; here
+		 * cpboot enables it only while the CP is powered.
+		 */
 		vdd_lldo1s: buck7s {
 			regulator-name = "vdd_lldo1s";
-			regulator-always-on;
 		};
 
 		usb_ldo6s: ldo6s {
@@ -923,6 +925,7 @@
 };
 
 &cpboot {
+	vddrf-supply = <&vdd_lldo1s>;
 	memory-region = <&cp_rmem>, <&cp_rmem1>, <&ect_mem>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&tray_detect>;
