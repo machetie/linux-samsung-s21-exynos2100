@@ -54,7 +54,7 @@
 	gpio-keys {
 		compatible = "gpio-keys";
 
-		pinctrl-0 = <&key_voldown &key_volup>;
+		pinctrl-0 = <&key_voldown &key_volup &hall_cover>;
 		pinctrl-names = "default";
 
 		voldown-key {
@@ -69,6 +69,18 @@
 			gpios = <&gpa0 3 GPIO_ACTIVE_LOW>;
 			linux,code = <KEY_VOLUMEUP>;
 			debounce-interval = <15>;
+		};
+
+		/*
+		 * Flip/book cover hall switch. Not SW_LID: logind would suspend
+		 * on it, and suspend does not work well enough yet. No wake.
+		 */
+		cover-switch {
+			label = "Cover";
+			gpios = <&gpa3 6 GPIO_ACTIVE_LOW>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_MACHINE_COVER>;
+			debounce-interval = <50>;
 		};
 	};
 
@@ -408,6 +420,13 @@
 
 	tsp_attn_irq: tsp-attn-irq-pins {
 		samsung,pins = "gpa1-0";
+		samsung,pin-function = <0xf>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <0>;
+	};
+
+	hall_cover: hall-cover-pins {
+		samsung,pins = "gpa3-6";
 		samsung,pin-function = <0xf>;
 		samsung,pin-pud = <0>;
 		samsung,pin-drv = <0>;
