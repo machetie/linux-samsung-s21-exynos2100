@@ -22,8 +22,8 @@
 #define CMD_QUERY_RETRIES	8
 
 /* Message length */
-#define CMD_QUERY_NUM_MAX	9
-#define MSG_COORD_NUM_MAX	12
+#define CMD_QUERY_NUM_MAX	32
+#define MSG_COORD_NUM_MAX	16
 
 /* Commands */
 #define CMD_QUERY		0x2a
@@ -31,6 +31,12 @@
 struct wacom_w9000_variant {
 	const u8 cmd_query_num;
 	const u8 msg_coord_num;
+	/* Query data is read without a command, at this offset */
+	const u8 query_offset;
+	/* Valid bits of the pressure word, 0 for all of them */
+	const u16 pressure_mask;
+	/* Packet ID of coordinate data, 0 if the chip sends nothing else */
+	const u8 coord_id;
 	const char *name;
 };
 
@@ -85,14 +91,21 @@ static int wacom_w9000_query(struct wacom_w9000_data *wacom_data)
 {
 	struct i2c_client *client = wacom_data->client;
 	struct device *dev = &wacom_data->client->dev;
-	u8 data[CMD_QUERY_NUM_MAX];
+	u8 buf[CMD_QUERY_NUM_MAX];
+	u8 offset = wacom_data->variant->query_offset;
+	u8 len = wacom_data->variant->cmd_query_num;
+	u8 *data = buf + offset;
 	int retry;
 	int error;
 
 	for (retry = 0; retry < CMD_QUERY_RETRIES; retry++) {
-		error = wacom_w9000_read(client, CMD_QUERY,
-					 wacom_data->variant->cmd_query_num,
-					 data);
+		if (offset) {
+			error = i2c_master_recv(client, buf, len);
+			if (error >= 0)
+				error = error == len ? 0 : -EIO;
+		} else {
+			error = wacom_w9000_read(client, CMD_QUERY, len, buf);
+		}
 		if (!error && data[0] == 0x0f)
 			break;
 	}
@@ -103,8 +116,7 @@ static int wacom_w9000_query(struct wacom_w9000_data *wacom_data)
 	if (data[0] != 0x0f)
 		return -EIO;
 
-	dev_dbg(dev, "query: %*ph, %d\n",
-		wacom_data->variant->cmd_query_num, data, retry);
+	dev_dbg(dev, "query: %*ph, %d\n", len, buf, retry);
 
 	wacom_data->prop.max_x = get_unaligned_be16(&data[1]);
 	wacom_data->prop.max_y = get_unaligned_be16(&data[3]);
@@ -169,6 +181,11 @@ static void wacom_w9000_coord(struct wacom_w9000_data *wacom_data)
 
 	dev_dbg(dev, "data: %*ph\n", wacom_data->variant->msg_coord_num, data);
 
+	/* Skip notifications and command replies */
+	if (wacom_data->variant->coord_id &&
+	    (data[0] & 0x0f) != wacom_data->variant->coord_id)
+		return;
+
 	if (data[0] & BIT(7)) {
 		wacom_data->pen_proximity = true;
 
@@ -179,6 +196,8 @@ static void wacom_w9000_coord(struct wacom_w9000_data *wacom_data)
 		x = get_unaligned_be16(&data[1]);
 		y = get_unaligned_be16(&data[3]);
 		pressure = get_unaligned_be16(&data[5]);
+		if (wacom_data->variant->pressure_mask)
+			pressure &= wacom_data->variant->pressure_mask;
 
 		if (wacom_data->variant->msg_coord_num > 7)
 			distance = data[7];
@@ -412,10 +431,21 @@ static const struct wacom_w9000_variant w9007a_v1 = {
 	.name = "Wacom W9007A V1 Digitizer",
 };
 
+/* Galaxy S21 Ultra, protocol from the stock sec_input wacom driver */
+static const struct wacom_w9000_variant w9020 = {
+	.cmd_query_num	= 32,
+	.msg_coord_num	= 16,
+	.query_offset	= 16,
+	.pressure_mask	= 0x0fff,
+	.coord_id	= 1,
+	.name = "Wacom W9020 Digitizer",
+};
+
 static const struct of_device_id wacom_w9000_of_match[] = {
 	{ .compatible = "wacom,w9002", .data = &w9002 },
 	{ .compatible = "wacom,w9007a-lt03", .data = &w9007a_lt03, },
 	{ .compatible = "wacom,w9007a-v1", .data = &w9007a_v1, },
+	{ .compatible = "wacom,w9020", .data = &w9020, },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, wacom_w9000_of_match);
