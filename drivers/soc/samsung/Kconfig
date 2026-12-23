@@ -75,4 +75,14 @@ config SAMSUNG_PM_CHECK_CHUNKSIZE
 config EXYNOS_REGULATOR_COUPLER
 	bool "Exynos SoC Regulator Coupler" if COMPILE_TEST
 	depends on ARCH_EXYNOS || COMPILE_TEST
+
+config EXYNOS_CPBOOT
+	tristate "Exynos 2100 Shannon s5123ap CP boot and IPC driver"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on NET
+	select MFD_SYSCON
+	help
+	  Boot-inert control, SMC firmware authentication, PMU power
+	  sequencing, mailbox control, and SBD shared-memory IPC driver for
+	  the integrated Shannon s5123ap modem on Exynos 2100 (p3s).
 endif
