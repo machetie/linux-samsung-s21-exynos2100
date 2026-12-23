@@ -627,6 +627,7 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 	u16 width_mm = 0, height_mm = 0;
 	struct device_node *panel_node;
 	enum drm_panel_orientation orientation = DRM_MODE_PANEL_ORIENTATION_UNKNOWN;
+	int connector_type = DRM_MODE_CONNECTOR_Unknown;
 	const struct drm_format_info *format;
 	u64 size;
 	struct resource *res, *mem = NULL;
@@ -710,6 +711,9 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 			drm_of_get_panel_orientation(panel_node, &orientation);
 			of_node_put(panel_node);
 		}
+		/* userspace pairs a backlight only with an internal panel */
+		if (of_property_read_bool(of_node, "samsung,dsi-panel"))
+			connector_type = DRM_MODE_CONNECTOR_DSI;
 	} else {
 		drm_err(dev, "no simplefb configuration found\n");
 		return ERR_PTR(-ENODEV);
@@ -867,7 +871,7 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 
 	connector = &sdev->connector;
 	ret = drm_connector_init(dev, connector, &simpledrm_connector_funcs,
-				 DRM_MODE_CONNECTOR_Unknown);
+				 connector_type);
 	if (ret)
 		return ERR_PTR(ret);
 	drm_connector_helper_add(connector, &simpledrm_connector_helper_funcs);

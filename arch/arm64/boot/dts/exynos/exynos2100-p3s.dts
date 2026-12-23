@@ -29,6 +29,7 @@
 			compatible = "simple-framebuffer";
 			memory-region = <&cont_splash_mem>;
 			panel = <&display_panel>;
+			samsung,dsi-panel;
 			samsung,decon-trig = <0x00 0x19f00000 0x0030>;
 			clocks = <&cmu_dpub CLK_GOUT_DPUB_ACLK_DECON>,
 				 <&cmu_dpub CLK_GOUT_DPUB_AD_APB_DECON_MAIN_PCLKM>,

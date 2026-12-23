@@ -468,7 +468,7 @@ static int max77705_set_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 		err = max77705_set_integer(chg, MAX77705_CHG_CC_LIM,
 					   MAX77705_CURRENT_CHGIN_MIN,
-					   MAX77705_CURRENT_CHGIN_MAX,
+					   MAX77705_CURRENT_CHG_MAX,
 					   MAX77705_CURRENT_CHG_STEP,
 					   val->intval);
 		break;
