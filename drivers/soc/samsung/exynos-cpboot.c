@@ -29,7 +29,6 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
-#include <linux/of_reserved_mem.h>
 #include <linux/overflow.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
@@ -3038,6 +3037,28 @@ ATTRIBUTE_GROUPS(cpboot);
 
 /* ---------- Platform probe / remove ---------- */
 
+/*
+ * Read the region from the node's "reg" rather than through
+ * of_reserved_mem_region_to_resource(): on kernels without the reserved_mem
+ * name fix, that lookup oopses once init memory is freed.
+ */
+static int cpboot_rmem_to_resource(struct device_node *np, unsigned int idx,
+				   struct resource *res)
+{
+	struct device_node *target;
+	int ret = -ENODEV;
+
+	target = of_parse_phandle(np, "memory-region", idx);
+	if (!target)
+		return ret;
+
+	if (of_device_is_available(target))
+		ret = of_address_to_resource(target, 0, res);
+	of_node_put(target);
+
+	return ret;
+}
+
 static int cpboot_init_rmem(struct exynos_cpboot *cp)
 {
 	static const char * const names[CPBOOT_NUM_RMEM] = {
@@ -3050,8 +3071,7 @@ static int cpboot_init_rmem(struct exynos_cpboot *cp)
 		struct cpboot_rmem_dev *rdev = &cp->rmem[i];
 
 		rdev->cp = cp;
-		ret = of_reserved_mem_region_to_resource(cp->dev->of_node, i,
-							 &rdev->res);
+		ret = cpboot_rmem_to_resource(cp->dev->of_node, i, &rdev->res);
 		if (ret) {
 			dev_err(cp->dev, "memory-region[%u] missing: %d\n",
 				i, ret);
@@ -3071,9 +3091,8 @@ static int cpboot_init_rmem(struct exynos_cpboot *cp)
 		}
 	}
 
-	ret = of_reserved_mem_region_to_resource(cp->dev->of_node,
-						 CPBOOT_NUM_RMEM,
-						 &cp->ect_res);
+	ret = cpboot_rmem_to_resource(cp->dev->of_node, CPBOOT_NUM_RMEM,
+				      &cp->ect_res);
 	if (!ret)
 		cp->ect_res_valid = true;
 

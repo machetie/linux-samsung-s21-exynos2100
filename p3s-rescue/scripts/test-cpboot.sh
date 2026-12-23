@@ -388,7 +388,7 @@ typedef irqreturn_t (*irq_handler_t)(int, void *);
 #define IRQ_HANDLED 1
 #define system_unbound_wq NULL
 
-struct device { int dummy; };
+struct device { struct device_node *of_node; };
 struct device_attribute { int dummy; };
 struct attribute { const char *name; int mode; };
 struct attribute_group { struct attribute **attrs; };
@@ -520,6 +520,7 @@ struct regulator;
 #define disable_irq_nosync(i) ((void)(i), mock_disable_irq_nosync_calls++)
 #define of_reserved_mem_region_to_resource(np, i, r) (-ENODEV)
 #define of_parse_phandle(np, n, i) NULL
+#define of_device_is_available(np) (0)
 #define of_address_to_resource(np, i, r) (-ENODEV)
 #define of_irq_get(np, i) (-ENODEV)
 #define of_node_put(np) do {} while (0)
