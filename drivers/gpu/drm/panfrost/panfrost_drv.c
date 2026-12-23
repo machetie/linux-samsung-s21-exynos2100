@@ -22,6 +22,7 @@
 #include <drm/drm_utils.h>
 
 #include "panfrost_device.h"
+#include "panfrost_devfreq.h"
 #include "panfrost_drv.h"
 #include "panfrost_gem.h"
 #include "panfrost_mmu.h"
@@ -1393,9 +1394,15 @@ static const struct of_device_id dt_match[] = {
 };
 MODULE_DEVICE_TABLE(of, dt_match);
 
+static void panfrost_shutdown(struct platform_device *pdev)
+{
+	panfrost_devfreq_quiesce(platform_get_drvdata(pdev));
+}
+
 static struct platform_driver panfrost_driver = {
 	.probe		= panfrost_probe,
 	.remove		= panfrost_remove,
+	.shutdown	= panfrost_shutdown,
 	.driver		= {
 		.name	= "panfrost",
 		.pm	= pm_ptr(&panfrost_pm_ops),

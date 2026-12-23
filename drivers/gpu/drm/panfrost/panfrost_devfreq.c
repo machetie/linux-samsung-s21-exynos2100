@@ -7,6 +7,7 @@
 #include <linux/nvmem-consumer.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
+#include <linux/pm_runtime.h>
 
 #include <drm/drm_print.h>
 
@@ -28,6 +29,37 @@ static void panfrost_devfreq_update_utilization(struct panfrost_devfreq *pfdevfr
 	pfdevfreq->time_last_update = now;
 }
 
+/*
+ * Exynos 2100: the rate is a request to firmware, which is only sent with the
+ * GPU powered. devfreq also calls in here (cooling, min/max writes) while the
+ * GPU is runtime suspended.
+ */
+static int panfrost_devfreq_target_fw(struct device *dev, unsigned long *freq)
+{
+	struct panfrost_device *pfdev = dev_get_drvdata(dev);
+	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
+	int active, err;
+
+	/* Negative: runtime PM is not enabled yet, the GPU is powered */
+	active = pm_runtime_get_if_active(dev);
+	if (!active || pfdevfreq->quiesced) {
+		*freq = pfdevfreq->current_frequency;
+		err = 0;
+	} else {
+		err = dev_pm_opp_set_rate(dev, *freq);
+		if (!err) {
+			/* Not what was asked for once the clock gave up */
+			*freq = clk_get_rate(pfdev->clock);
+			pfdevfreq->current_frequency = *freq;
+		}
+	}
+
+	if (active > 0)
+		pm_runtime_put(dev);
+
+	return err;
+}
+
 static int panfrost_devfreq_target(struct device *dev, unsigned long *freq,
 				   u32 flags)
 {
@@ -39,6 +71,9 @@ static int panfrost_devfreq_target(struct device *dev, unsigned long *freq,
 	if (IS_ERR(opp))
 		return PTR_ERR(opp);
 	dev_pm_opp_put(opp);
+
+	if (pfdev->is_exynos2100)
+		return panfrost_devfreq_target_fw(dev, freq);
 
 	err = dev_pm_opp_set_rate(dev, *freq);
 	if (!err)
@@ -242,7 +277,57 @@ void panfrost_devfreq_resume(struct panfrost_device *pfdev)
 
 	panfrost_devfreq_reset(pfdevfreq);
 
+	/*
+	 * Whether the firmware's rate and voltage survive a GPU power cycle is
+	 * not known, so ask again. The clock framework drops a request for the
+	 * current rate: go to the slowest rate and back.
+	 */
+	if (pfdev->is_exynos2100 && !pfdevfreq->quiesced) {
+		unsigned long freq = pfdevfreq->current_frequency;
+
+		clk_set_rate(pfdev->clock, 0);	/* rounds to the slowest */
+		clk_set_rate(pfdev->clock, freq);
+	}
+
 	devfreq_resume_device(pfdevfreq->devfreq);
+}
+
+/*
+ * Exynos 2100: before system sleep or reboot go back to the slowest rate, which
+ * is the boot rate, and stay there.
+ */
+void panfrost_devfreq_quiesce(struct panfrost_device *pfdev)
+{
+	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
+	struct device *dev = pfdev->base.dev;
+	struct dev_pm_opp *opp;
+	unsigned long freq = 0;
+
+	if (!pfdev->is_exynos2100 || !pfdevfreq->devfreq)
+		return;
+
+	mutex_lock(&pfdevfreq->devfreq->lock);
+	pfdevfreq->quiesced = true;
+	mutex_unlock(&pfdevfreq->devfreq->lock);
+
+	opp = dev_pm_opp_find_freq_ceil(dev, &freq);
+	if (IS_ERR(opp))
+		return;
+	dev_pm_opp_put(opp);
+
+	if (clk_get_rate(pfdev->clock) <= freq)
+		return;
+
+	if (pm_runtime_resume_and_get(dev) < 0)
+		return;
+	if (!dev_pm_opp_set_rate(dev, freq))
+		pfdevfreq->current_frequency = clk_get_rate(pfdev->clock);
+	pm_runtime_put_noidle(dev);
+}
+
+void panfrost_devfreq_unquiesce(struct panfrost_device *pfdev)
+{
+	pfdev->pfdevfreq.quiesced = false;
 }
 
 void panfrost_devfreq_suspend(struct panfrost_device *pfdev)

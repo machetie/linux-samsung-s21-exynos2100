@@ -582,6 +582,8 @@ static int panfrost_device_resume(struct device *dev)
 	if (ret)
 		goto err_resume;
 
+	panfrost_devfreq_unquiesce(pfdev);
+
 	return 0;
 
 err_resume:
@@ -604,9 +606,13 @@ static int panfrost_device_suspend(struct device *dev)
 	if (pfdev->is_exynos2100 && !pfdev->drm_registered)
 		return 0;
 
+	panfrost_devfreq_quiesce(pfdev);
+
 	ret = pm_runtime_force_suspend(dev);
-	if (ret)
+	if (ret) {
+		panfrost_devfreq_unquiesce(pfdev);
 		return ret;
+	}
 
 	if (pfdev->comp->pm_features & BIT(GPU_PM_CLK_DIS)) {
 		if (pfdev->bus_clock)

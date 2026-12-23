@@ -18,6 +18,8 @@ struct panfrost_devfreq {
 	struct thermal_cooling_device *cooling;
 	struct devfreq_simple_ondemand_data gov_data;
 	bool opp_of_table_added;
+	/* Exynos 2100: held at the boot rate for sleep or reboot */
+	bool quiesced;
 
 	unsigned long current_frequency;
 	unsigned long fast_rate;
@@ -38,6 +40,8 @@ void panfrost_devfreq_fini(struct panfrost_device *pfdev);
 
 void panfrost_devfreq_resume(struct panfrost_device *pfdev);
 void panfrost_devfreq_suspend(struct panfrost_device *pfdev);
+void panfrost_devfreq_quiesce(struct panfrost_device *pfdev);
+void panfrost_devfreq_unquiesce(struct panfrost_device *pfdev);
 
 void panfrost_devfreq_record_busy(struct panfrost_devfreq *devfreq);
 void panfrost_devfreq_record_idle(struct panfrost_devfreq *devfreq);
