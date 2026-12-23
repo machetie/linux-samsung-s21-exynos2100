@@ -401,4 +401,7 @@
 #define CLK_GOUT_AUD_TREX_CLK			108
 #define CLK_GOUT_AUD_TREX_PCLK			109
 
+/* ACPM firmware clocks, provider "samsung,exynos2100-acpm-ipc" */
+#define CLK_ACPM_G3D_SHADER			0
+
 #endif /* _DT_BINDINGS_CLOCK_EXYNOS2100_H */
