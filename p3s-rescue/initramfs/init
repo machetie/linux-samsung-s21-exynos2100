@@ -60,6 +60,30 @@ load_ufs_modules() {
     return 0
 }
 
+SPLASH_PID=""
+# Boot animation on fb0. Background only, never waited for: a missing or failing
+# program leaves the boot exactly as it was. Off with RESCUE_SPLASH="0" in
+# rescue.conf or p3s.nosplash on the command line.
+start_splash() {
+    _splash="${P3S_SPLASH:-/usr/bin/p3s-splash}"
+    [ "${RESCUE_SPLASH:-1}" = "0" ] && return 0
+    grep -qw 'p3s\.nosplash' "${P3S_CMDLINE:-/proc/cmdline}" 2>/dev/null && return 0
+    [ -x "${_splash}" ] || return 0
+    "${_splash}" < /dev/null > /dev/null 2>&1 &
+    SPLASH_PID=$!
+    return 0
+}
+
+# Bring the text console back (the splash leaves a VT that a session owns alone).
+splash_text() {
+    [ -n "${SPLASH_PID}" ] || return 0
+    if grep -q 'p3s-splash' "${P3S_PROC_DIR:-/proc}/${SPLASH_PID}/cmdline" 2>/dev/null; then
+        kill -USR1 "${SPLASH_PID}" 2>/dev/null || true
+    fi
+    SPLASH_PID=""
+    return 0
+}
+
 # TERM all rescue daemons at once, give them one 0.2 s, then KILL what is left.
 stop_rescue_daemons() {
     _pids=""
@@ -350,6 +374,7 @@ mkdir -p /dev/pts /run /sys/fs/pstore /tmp
 mount -t devpts   devpts   /dev/pts
 mount -t tmpfs    tmpfs    /run
 mount -t tmpfs    tmpfs    /tmp
+start_splash
 mount -t configfs configfs /sys/kernel/config
 mount -t pstore   pstore   /sys/fs/pstore 2>/dev/null || true
 
@@ -515,6 +540,10 @@ boot_menu() {
 }
 boot_menu
 
+if [ "${BOOT_MODE}" != "rootfs" ]; then
+    splash_text
+fi
+
 if [ "${BOOT_MODE}" != "rootfs" ] && [ -n "${DROPBEAR_PID}" ]; then
     log_dropbear_hostkey
 fi
@@ -577,7 +606,7 @@ fi
 
 if [ "${BOOT_MODE}" = "rootfs" ] || [ -f /run/go-rootfs ]; then
     rm -f /run/go-rootfs
-    try_switch_root || true
+    try_switch_root || splash_text
 fi
 
 log "init done, entering PID 1 supervision loop"
@@ -586,7 +615,7 @@ while :; do
     if [ -f /run/go-rootfs ]; then
         log "supervision: /run/go-rootfs trigger detected; attempting switch_root"
         rm -f /run/go-rootfs
-        try_switch_root || true
+        try_switch_root || splash_text
     fi
     if [ -n "$CONSOLE_PID" ] && ! kill -0 "$CONSOLE_PID" 2>/dev/null; then
         log "console shell exited; respawning"
