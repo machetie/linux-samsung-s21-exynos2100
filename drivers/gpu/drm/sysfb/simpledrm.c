@@ -247,6 +247,9 @@ struct simpledrm_device {
 	struct device_link **pwr_dom_links;
 #endif
 
+	/* Exynos DECON trigger control register, or NULL */
+	void __iomem *decon_trig;
+
 	/* modesetting */
 	u32 formats[DRM_SYSFB_PLANE_NFORMATS(1)];
 	struct drm_plane primary_plane;
@@ -576,8 +579,50 @@ static const u64 simpledrm_primary_plane_format_modifiers[] = {
 	DRM_SYSFB_PLANE_FORMAT_MODIFIERS,
 };
 
+/* Exynos 2100 DECON0 registers (cal_2100/regs-decon.h) */
+#define EXYNOS_DECON_GLOBAL_CON		0x0020
+#define EXYNOS_DECON_GLOBAL_EN		BIT(1)
+#define EXYNOS_DECON_HW_TRIG_MASK	BIT(4)
+#define EXYNOS_DECON_HW_TRIG_EN		BIT(0)
+
+/*
+ * The hardware trigger is seen going back to the bootloader's "off and masked"
+ * early in boot, without any driver writing it. A command mode panel then keeps
+ * its last picture, so switch the trigger on again whenever something is drawn.
+ * A mask alone (HW_TRIG_EN still set) is the backlight driver's: leave it.
+ */
+static void simpledrm_rearm_exynos_decon(struct simpledrm_device *sdev)
+{
+	struct drm_device *dev = &sdev->sysfb.dev;
+	u32 trig;
+	int idx;
+
+	if (!sdev->decon_trig || !drm_dev_enter(dev, &idx))
+		return;
+
+	trig = readl(sdev->decon_trig);
+	if (!(trig & EXYNOS_DECON_HW_TRIG_EN)) {
+		writel((trig & ~EXYNOS_DECON_HW_TRIG_MASK) | EXYNOS_DECON_HW_TRIG_EN,
+		       sdev->decon_trig);
+		dev_info_ratelimited(dev->dev,
+				     "DECON0 TE trigger was off (TRIG=0x%08x), on again\n",
+				     trig);
+	}
+
+	drm_dev_exit(idx);
+}
+
+static void simpledrm_primary_plane_atomic_update(struct drm_plane *plane,
+						  struct drm_atomic_commit *state)
+{
+	drm_sysfb_plane_helper_atomic_update(plane, state);
+	simpledrm_rearm_exynos_decon(container_of(plane, struct simpledrm_device,
+						  primary_plane));
+}
+
 static const struct drm_plane_helper_funcs simpledrm_primary_plane_helper_funcs = {
 	DRM_SYSFB_PLANE_HELPER_FUNCS,
+	.atomic_update = simpledrm_primary_plane_atomic_update,
 };
 
 static const struct drm_plane_funcs simpledrm_primary_plane_funcs = {
@@ -926,14 +971,9 @@ static int simpledrm_pm_resume(struct device *dev)
 
 static DEFINE_SIMPLE_DEV_PM_OPS(simpledrm_pm_ops, simpledrm_pm_suspend, simpledrm_pm_resume);
 
-/* Exynos 2100 DECON0 registers (cal_2100/regs-decon.h) */
-#define EXYNOS_DECON_GLOBAL_CON		0x0020
-#define EXYNOS_DECON_GLOBAL_EN		BIT(1)
-#define EXYNOS_DECON_HW_TRIG_MASK	BIT(4)
-#define EXYNOS_DECON_HW_TRIG_EN		BIT(0)
-
 static void simpledrm_unmask_exynos_decon(struct platform_device *pdev)
 {
+	struct simpledrm_device *sdev = platform_get_drvdata(pdev);
 	struct device_node *np = pdev->dev.of_node;
 	u32 vals[3];
 	phys_addr_t phys;
@@ -944,7 +984,7 @@ static void simpledrm_unmask_exynos_decon(struct platform_device *pdev)
 		return;
 
 	phys = ((phys_addr_t)vals[0] << 32) | vals[1];
-	base = ioremap(phys, 0x100);
+	base = devm_ioremap(&pdev->dev, phys, 0x100);
 	if (!base) {
 		dev_warn(&pdev->dev, "failed to map DECON0 at %pa\n", &phys);
 		return;
@@ -953,7 +993,7 @@ static void simpledrm_unmask_exynos_decon(struct platform_device *pdev)
 	global = readl(base + EXYNOS_DECON_GLOBAL_CON);
 	if (!(global & EXYNOS_DECON_GLOBAL_EN)) {
 		dev_warn(&pdev->dev, "DECON0 disabled (GLOBAL_CON=0x%08x)\n", global);
-		goto out_unmap;
+		return;
 	}
 
 	trig = readl(base + vals[2]);
@@ -969,8 +1009,7 @@ static void simpledrm_unmask_exynos_decon(struct platform_device *pdev)
 			 global, trig);
 	}
 
-out_unmap:
-	iounmap(base);
+	sdev->decon_trig = base + vals[2];
 }
 
 static int simpledrm_probe(struct platform_device *pdev)
