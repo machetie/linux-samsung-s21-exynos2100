@@ -60,15 +60,25 @@ load_ufs_modules() {
     return 0
 }
 
-stop_child_pid() {
-    _var="$1"
-    eval "_pid=\${${_var}:-}"
-    if [ -n "${_pid}" ] && kill -0 "${_pid}" 2>/dev/null; then
-        kill -TERM "${_pid}" 2>/dev/null || true
+# TERM all rescue daemons at once, give them one 0.2 s, then KILL what is left.
+stop_rescue_daemons() {
+    _pids=""
+    for _pid in "${DROPBEAR_PID:-}" "${TELNETD_PID:-}" "${ACM_SHELL_PID:-}" "${CONSOLE_PID:-}"; do
+        if [ -n "${_pid}" ] && kill -0 "${_pid}" 2>/dev/null; then
+            kill -TERM "${_pid}" 2>/dev/null || true
+            _pids="${_pids} ${_pid}"
+        fi
+    done
+    if [ -n "${_pids}" ]; then
         sleep 0.2
-        kill -KILL "${_pid}" 2>/dev/null || true
+        for _pid in ${_pids}; do
+            kill -KILL "${_pid}" 2>/dev/null || true
+        done
     fi
-    eval "${_var}=\"\""
+    DROPBEAR_PID=""
+    TELNETD_PID=""
+    ACM_SHELL_PID=""
+    CONSOLE_PID=""
 }
 
 find_userdata_dev() {
@@ -297,10 +307,7 @@ try_switch_root() {
         fi
 
         log "switch_root: stopping rescue daemons before handing console/USB to rootfs..."
-        stop_child_pid DROPBEAR_PID
-        stop_child_pid TELNETD_PID
-        stop_child_pid ACM_SHELL_PID
-        stop_child_pid CONSOLE_PID
+        stop_rescue_daemons
 
         if [ -w "${_sys_dir}/class/graphics/fb0/blank" ]; then
             echo 0 > "${_sys_dir}/class/graphics/fb0/blank" 2>/dev/null || true
