@@ -349,6 +349,16 @@ CONSOLE_PID=""
 start_dropbear() {
     log "dropbear start"
     mkdir -p /etc/dropbear
+    dropbear -R -F -E -b /etc/issue -P /run/dropbear.pid \
+             -p "$RESCUE_NCM_ADDR:$RESCUE_SSH_PORT" \
+             -p "$RESCUE_RNDIS_ADDR:$RESCUE_SSH_PORT" \
+             >> /run/dropbear.log 2>&1 &
+    DROPBEAR_PID=$!
+}
+
+# No eager key generation at boot: "dropbear -R" creates the key at the first
+# connection. Rescue and telnet mode create it early to log the public half.
+log_dropbear_hostkey() {
     if [ ! -f /etc/dropbear/dropbear_ed25519_host_key ] && [ -x /usr/bin/dropbearkey ]; then
         dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key >/dev/null 2>&1 || true
     fi
@@ -356,11 +366,6 @@ start_dropbear() {
         _hk_pub=$(dropbearkey -y -f /etc/dropbear/dropbear_ed25519_host_key 2>/dev/null | grep '^ssh-ed25519 ' || true)
         [ -n "${_hk_pub}" ] && log "dropbear hostkey: ${_hk_pub}"
     fi
-    dropbear -R -F -E -b /etc/issue -P /run/dropbear.pid \
-             -p "$RESCUE_NCM_ADDR:$RESCUE_SSH_PORT" \
-             -p "$RESCUE_RNDIS_ADDR:$RESCUE_SSH_PORT" \
-             >> /run/dropbear.log 2>&1 &
-    DROPBEAR_PID=$!
 }
 
 telnet_armed() {
@@ -471,6 +476,10 @@ boot_menu() {
     esac
 }
 boot_menu
+
+if [ "${BOOT_MODE}" != "rootfs" ] && [ -n "${DROPBEAR_PID}" ]; then
+    log_dropbear_hostkey
+fi
 
 if telnet_armed; then
     start_telnetd
