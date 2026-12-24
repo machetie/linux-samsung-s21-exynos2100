@@ -302,8 +302,9 @@ main = s.split('if [ "${P3S_INIT_SOURCE_ONLY:-0}" = "1" ]; then', 1)[1]
 i_drop = main.index("start_dropbear")
 i_acm = main.index("spawn_acm_shell")
 i_ufs = main.index("load_ufs_modules")
+i_menu = main.index("\nboot_menu\n")
 i_gpu = main.index("p3s-gpu-init")
-sys.exit(0 if i_drop < i_acm < i_ufs < i_gpu else 1)
+sys.exit(0 if i_drop < i_ufs < i_menu < i_acm < i_gpu else 1)
 PYEOF
 then
 	ok "case 10b: RESCUE_GPU_AUTO=\"0\" default and /init orders USB/SSH + UFS strictly before p3s-gpu-init"

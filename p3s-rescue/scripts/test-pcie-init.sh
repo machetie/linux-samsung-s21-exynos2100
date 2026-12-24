@@ -352,9 +352,10 @@ main = s.split('if [ "${P3S_INIT_SOURCE_ONLY:-0}" = "1" ]; then', 1)[1]
 i_drop = main.index("start_dropbear")
 i_acm = main.index("spawn_acm_shell")
 i_ufs = main.index("load_ufs_modules")
+i_menu = main.index("\nboot_menu\n")
 i_pcie = main.index("/usr/sbin/p3s-pcie-init")
 i_sw = main.index("try_switch_root")
-assert i_drop < i_acm < i_ufs < i_pcie < i_sw, (i_drop, i_acm, i_ufs, i_pcie, i_sw)
+assert i_drop < i_ufs < i_menu < i_acm < i_pcie < i_sw, (i_drop, i_ufs, i_menu, i_acm, i_pcie, i_sw)
 assert 'timeout "${RESCUE_PCIE_TIMEOUT:-15}" /usr/sbin/p3s-pcie-init' in main
 assert 'rescue USB/SSH unaffected' in main
 assert 'RESCUE_PCIE_AUTO="0"' in conf

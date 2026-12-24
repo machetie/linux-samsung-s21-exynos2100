@@ -431,6 +431,13 @@ case "${GADGET_STATUS}" in
     ;;
 esac
 
+# Before the menu (USB and SSH are already up): the UFS probe is asynchronous and
+# runs while the menu waits.
+if [ "${GADGET_STATUS}" != "0" ]; then
+    log "gadget unavailable (stage=${GADGET_STATUS}); loading UFS modules anyway so rootfs can boot"
+fi
+load_ufs_modules || true
+
 BLOCKMAP_MAPPED=0
 BOOT_MODE="rescue"
 
@@ -486,10 +493,6 @@ spawn_acm_shell() {
 }
 spawn_acm_shell
 
-if [ "${GADGET_STATUS}" != "0" ]; then
-    log "gadget unavailable (stage=${GADGET_STATUS}); loading UFS modules anyway so rootfs can boot"
-fi
-load_ufs_modules || true
 if [ -x /usr/sbin/p3s-blockmap ] && [ -d /sys/class/block/sda ]; then
     p3s-blockmap >/dev/kmsg 2>&1 || true
     [ -e /dev/block/by-name/boot ] && BLOCKMAP_MAPPED=1
