@@ -4,6 +4,8 @@
  *
  * Reads gpio-keys evdev devices and the USB ACM serial line simultaneously.
  * Selection (first match wins):
+ *   KEY_VOLUMEDOWN held at start        -> rescue (volume up and power held
+ *                                          are ignored: power is held at power-on)
  *   EV_KEY press 114 (KEY_VOLUMEDOWN)   -> rescue (stay in initramfs)
  *   EV_KEY press 115 (KEY_VOLUMEUP)     -> rootfs
  *   EV_KEY press 116 (KEY_POWER)        -> rootfs
@@ -22,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <termios.h>
 #include <time.h>
@@ -81,6 +84,16 @@ static int line_is(const char *line, const char *word)
 	return 1;
 }
 
+static int voldown_held(int fd)
+{
+	unsigned char keys[KEY_MAX / 8 + 1];
+
+	memset(keys, 0, sizeof(keys));
+	if (ioctl(fd, EVIOCGKEY(sizeof(keys)), keys) < 0)
+		return 0;
+	return (keys[KEY_VOLUMEDOWN / 8] >> (KEY_VOLUMEDOWN % 8)) & 1;
+}
+
 int main(int argc, char **argv)
 {
 	double timeout = 5.0, drain = 0.4;
@@ -88,6 +101,7 @@ int main(int argc, char **argv)
 	const char *ttys[MAX_FDS];
 	int nev = 0, ntt = 0, nfds = 0;
 	int i, argi;
+	int held = 0;
 
 	for (argi = 1; argi < argc; argi++) {
 		const char *a = argv[argi];
@@ -120,10 +134,10 @@ int main(int argc, char **argv)
 	int banner_len;
 
 	banner_len = snprintf(banner, sizeof(banner),
-		"p3s boot menu (timeout %.0fs)\r\n"
+		"p3s boot menu (timeout %.1fs)\r\n"
 		"  default / timeout         : boot Debian rootfs (userdata p3s-root)\r\n"
 		"  vol-up / power / 'rootfs' : boot Debian rootfs (userdata p3s-root)\r\n"
-		"  vol-down or type rescue   : rescue mode (stay in initramfs)\r\n"
+		"  hold vol-down or rescue   : rescue mode (stay in initramfs)\r\n"
 		"  type telnet               : rescue + USB telnet (DEBUG)\r\n",
 		timeout);
 	if (banner_len < 0)
@@ -170,6 +184,8 @@ int main(int argc, char **argv)
 				evdevs[i], strerror(errno));
 			continue;
 		}
+		if (voldown_held(fd))
+			held = 1;
 		pfd[nfds].fd = fd;
 		pfd[nfds].events = POLLIN;
 		kind[nfds] = 'e';
@@ -187,6 +203,11 @@ int main(int argc, char **argv)
 	const char *mode = NULL;
 	char line[MAX_LINE];
 	int line_len = 0;
+
+	if (held) {
+		mode = "rescue";
+		feedback("volume down held -> rescue (stay in initramfs)");
+	}
 
 	while (!mode) {
 		double left = deadline - now_s();

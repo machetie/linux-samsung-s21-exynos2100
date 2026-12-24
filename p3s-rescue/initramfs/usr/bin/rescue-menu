@@ -70,7 +70,7 @@ say "p3s boot menu (timeout ${TIMEOUT}s)"
 say "---------------------------------------"
 say " default / timeout         : boot Debian rootfs (userdata p3s-root)"
 say " vol-up / power / 'rootfs' : boot Debian rootfs"
-say " vol-down or 'rescue'      : rescue mode (stay in initramfs)"
+say " hold vol-down or 'rescue' : rescue mode (stay in initramfs)"
 say " 'telnet'                  : rescue + USB telnet (DEBUG)"
 say "---------------------------------------"
 
