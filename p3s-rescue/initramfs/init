@@ -86,6 +86,15 @@ find_userdata_dev() {
     return 1
 }
 
+# Set _now to the uptime in tenths of a second ("" if unreadable), without forking.
+uptime_tenths() {
+    _now=""
+    [ -r "$1" ] || return 0
+    read -r _up _ < "$1" || return 0
+    _frac="${_up#*.}"
+    _now=$((${_up%.*} * 10 + ${_frac%"${_frac#?}"}))
+}
+
 try_switch_root() {
     _newroot="${P3S_NEWROOT:-/newroot}"
     _run_dir="${P3S_RUN_DIR:-/run}"
@@ -93,7 +102,8 @@ try_switch_root() {
     _proc_dir="${P3S_PROC_DIR:-/proc}"
     _sys_dir="${P3S_SYSFS_DIR:-/sys}"
     _timeout="${P3S_SWITCH_ROOT_TIMEOUT:-20}"
-    _sleep_s="${P3S_SWITCH_SLEEP:-1}"
+    _sleep_s="${P3S_SWITCH_SLEEP:-0.1}"
+    _uptime="${P3S_UPTIME:-/proc/uptime}"
     _e2fsck="${P3S_E2FSCK:-/sbin/e2fsck}"
     _mount_cmd="${P3S_MOUNT_CMD:-mount}"
     _umount_cmd="${P3S_UMOUNT_CMD:-umount}"
@@ -115,25 +125,35 @@ try_switch_root() {
     _src_gpu_init="${P3S_GPU_INIT_SRC:-/usr/sbin/p3s-gpu-init}"
     _src_gpu_lib="${P3S_GPU_LIB_SRC:-/usr/lib/p3s-gpu.sh}"
     _src_gpu_accept="${P3S_GPU_ACCEPT_SRC:-/usr/sbin/p3s-gpu-accept}"
+    # _elapsed, _limit and the _next_* marks are in tenths of a second
     _elapsed=0
+    _limit=$((_timeout * 10))
+    _next_blockmap=0
+    _next_mount=0
     _found=0
     _target=""
 
     log "switch_root: waiting up to ${_timeout}s for userdata (${_label_want})..."
     mkdir -p "${_newroot}"
+    uptime_tenths "${_uptime}"
+    _start="${_now}"
 
-    while [ "${_elapsed}" -lt "${_timeout}" ]; do
+    while [ "${_elapsed}" -lt "${_limit}" ]; do
         _target=$(find_userdata_dev || true)
         if [ -z "${_target}" ] || [ ! -e "${_target}" ]; then
-            if [ -x /usr/sbin/p3s-blockmap ] && [ -d "${_sys_dir}/class/block/sda" ]; then
+            if [ "${_elapsed}" -ge "${_next_blockmap}" ] \
+               && [ -x /usr/sbin/p3s-blockmap ] && [ -d "${_sys_dir}/class/block/sda" ]; then
                 /usr/sbin/p3s-blockmap >/dev/null 2>&1 || true
+                _next_blockmap=$((_elapsed + 10))
             fi
         fi
 
         if [ -n "${_target}" ] && [ -e "${_target}" ]; then
             _label=$(dd if="${_target}" bs=1 skip=1144 count=16 2>/dev/null | tr -d '\0')
-            if [ "${_label}" = "${_label_want}" ]; then
-                log "switch_root: found ${_target} with label '${_label}' at ${_elapsed}s"
+            # a failed fsck/mount is retried about once a second, not every pass
+            if [ "${_label}" = "${_label_want}" ] && [ "${_elapsed}" -ge "${_next_mount}" ]; then
+                _next_mount=$((_elapsed + 10))
+                log "switch_root: found ${_target} with label '${_label}' at $((_elapsed / 10)).$((_elapsed % 10))s"
                 if [ -x "${_e2fsck}" ]; then
                     _fsck_rc=0
                     "${_e2fsck}" -p "${_target}" > "${_run_dir}/e2fsck.log" 2>&1 || _fsck_rc=$?
@@ -163,8 +183,19 @@ try_switch_root() {
             fi
         fi
 
-        [ "${_sleep_s}" != "0" ] && sleep "${_sleep_s}"
-        _elapsed=$((_elapsed + 1))
+        if [ "${_sleep_s}" = "0" ]; then
+            # host tests: no sleep, every pass counts as one second
+            _elapsed=$((_elapsed + 10))
+        else
+            sleep "${_sleep_s}"
+            # real time, so that the cost of each pass counts against the limit
+            uptime_tenths "${_uptime}"
+            if [ -n "${_start}" ] && [ -n "${_now}" ]; then
+                _elapsed=$((_now - _start))
+            else
+                _elapsed=$((_elapsed + 1))
+            fi
+        fi
     done
 
     if [ "${_found}" -eq 1 ]; then
